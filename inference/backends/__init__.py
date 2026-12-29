@@ -333,12 +333,13 @@ class Pro6000MultiGPUPipeline(Magi2Pipeline):
 
         ec = config.evaluation_config
         self.config, self.ec, self.device = config, ec, device
-        print_rank_0(f"[pro6000-8gpu] Loading 40L 482B transformer (quant={opts.quant_mode!r})")
+        eff_quant = "nvfp4" if (opts.quant_mode or "auto").strip().lower() in ("auto", "") else opts.quant_mode
+        print_rank_0(f"[pro6000-8gpu] Loading 40L 482B transformer (quant={eff_quant!r})")
         self.model = load_pro6000_8gpu_model(
             config.arch_config,
             ec.model_path,
             device,
-            quant_mode=opts.quant_mode,
+            quant_mode=eff_quant,
             nvfp4_model_path=opts.nvfp4_model_path,
         )
 
