@@ -1,0 +1,23 @@
+"""Force per-head query tiles for dense attention. Preserve LSE and FP32 sinks."""
+from .attnopt import _qkv, _finish
+
+
+def install(m, *, pack_gqa=False):
+    from flash_attn.cute.interface import flash_attn_func
+    fallback = m.Attention.forward
+    p = m.parallel
+
+    def forward(self, x, rope, ctx):
+        if p.world_size() < 2 or (self.num_heads_q, self.num_heads_kv, self.head_dim, rope.size(-1)) != (64, 8, 128, 96):
+            return fallback(self, x, rope, ctx)
+        x = self.pre_norm(x, ctx.sizes)
+        rows = x.shape[0]
+        q, kv, g = _qkv(self, x, rope, ctx, p.world_size())
+        k, v = kv[None, :ctx.valid].split((8, 8), 2)
+        o, lse = flash_attn_func(q[None], k, v, return_lse=True, pack_gqa=pack_gqa)
+        y = q.new_empty((rows, 8192))
+        _finish[(rows, 8)](o, lse.contiguous(), self.sinks, g, ctx.perm, y, rows,
+                           ctx.valid - rows*p.rank(), o.stride(2), o.stride(1))
+        return self.linear_proj(y, ctx.sizes)
+
+    m.Attention.forward = forward

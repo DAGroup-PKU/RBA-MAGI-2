@@ -1,9 +1,27 @@
+# RBA-fast-magi-2 (RBA-Accelerated MAGI-2 Inference)
+
+> **RBA-Accelerated Edition (`AI4AI-for-Anything/RBA-fast-magi-2`)** — This repository is an inference-accelerated derivative of [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) (`bb7cae9`), optimized by **[ResearchBoost-Agent (RBA)](https://github.com/AI4AI-for-Anything)** with hardware-aware Tensor Core kernels, memory-hierarchy scheduling, and collective communication overlap under strict multi-modal numerical fidelity verification.
+>
+> **Unified Multi-Architecture Acceleration Backends (`--kernel-backend {auto,b300,pro6000,hopper,upstream}`):**
+> 1. **NVIDIA Blackwell B300 / B200 (`--kernel-backend b300`, `SM100/SM103`)** — Full `rba_magi2` `stack9` dense kernel & Ulysses/EP communication overlap stack, optional `magi_cache` request-scoped video KV step reuse (`dense` / `one` / `two` / `three` / `five`), and `magi_sparse` block-sparse attention overlay.
+> 2. **NVIDIA RTX PRO 6000 Blackwell 96 GB (`--kernel-backend pro6000`, `SM120`)** — Native `sm_120a` NVFP4 (`E2M1` + `E4M3FN` block-16 scale) & FP8 Tensor Core kernels, 99 KB-SMEM-compliant fused `Attention` + 20-step `Sinkhorn` (`mHC`) + zero-sync `MultiHeadMoE` + dual-stream PCIe communication overlap, supporting **both 8-GPU zero-offload inference** and **1-GPU 96 GB single-card 482B inference** in two explicit Host DRAM modes:
+>    - **`--dram-mode in_memory` (Full In-Memory / Zero-NVMe Mode)**: `0` disk/NVMe reads during denoising; all offloaded NVFP4 MoE shards pinned 100% in Host DRAM with async PCIe H2D double-buffering (`>= 256 GB` RAM).
+>    - **`--dram-mode nvme_64g` (64 GB Host DRAM + Direct NVMe Streaming Mode)**: `<= 28 GB` peak Host RSS for `64 GB` DRAM workstations, streaming [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4) byte slices directly from NVMe into a 3-slot (`5.06 GiB`) Pinned DRAM ring -> double-buffered PCIe DMA -> SM120 compute with isolated 3-stage Text-Encode -> DiT-Denoise -> VAE-Decode execution.
+> 3. **NVIDIA Hopper H100 / H200 (`--kernel-backend hopper`, `SM90`)** — Fused FlashAttention with sinks, zero-sync SM90 grouped-GEMM `MultiHeadMoE`, register-resident 20-step Sinkhorn, batched peer NVLink Qwen restoration, and `fp8` / `nvfp4` branches.
+>
+> **Pre-Quantized 482B NVFP4 Weights (`277.81 GiB`, 37 `safetensors` shards + `configs.json`):** [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4)
+>
+> Original `LICENSE` (MAGI Model Community License Agreement v1.0), `NOTICE`, and `THIRD_PARTY_LICENSES.md` from SandAI are preserved in full.
+
+---
+
 ![magi-logo](logo.png)
 
 ---
 
 <p align="center">
   <a href="https://sand.ai"><img alt="Sand.ai Homepage" src="https://img.shields.io/badge/Sand.ai-Homepage-333333.svg?logo=data:image/svg%2bxml;base64,PHN2ZyB3aWR0aD0iODAwIiBoZWlnaHQ9IjgwMCIgdmlld0JveD0iMCAwIDgwMCA4MDAiIGZpbGw9Im5vbmUiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+CjxwYXRoIGZpbGwtcnVsZT0iZXZlbm9kZCIgY2xpcC1ydWxlPSJldmVub2RkIiBkPSJNMjI3IDIyNS4wODVDMjI3IDIwMi4zMDMgMjI3IDE5MC45MTIgMjMxLjQzNyAxODIuMjExQzIzNS4zMzkgMTc0LjU1NyAyNDEuNTY2IDE2OC4zMzQgMjQ5LjIyNiAxNjQuNDM0QzI1Ny45MzMgMTYwIDI2OS4zMzIgMTYwIDI5Mi4xMjkgMTYwSDUwNy44NzFDNTA5LjI5NSAxNjAgNTEwLjY3NiAxNjAgNTEyLjAxNCAxNjAuMDAxQzUzMi4wODIgMTYwLjAxNyA1NDIuNjExIDE2MC4yNzcgNTUwLjc3NCAxNjQuNDM0QzU1OC40MzQgMTY4LjMzNCA1NjQuNjYxIDE3NC41NTcgNTY4LjU2MyAxODIuMjExQzU3MyAxOTAuOTEyIDU3MyAyMDIuMzAzIDU3MyAyMjUuMDg1VjI1Ni41NThDNTczIDI5MS4zMTkgNTczIDMwOC43IDU2NS4wMzUgMzIzLjI3OUM1NTguNzU2IDMzNC43NzIgNTQzLjU2NSAzNDYuMTEgNTIzLjA3OCAzNTkuNjA1QzUxNC42NzQgMzY1LjE0MSA1MTAuNDcyIDM2Ny45MDkgNTA1LjYzOSAzNjcuOTM2QzUwMC44MDYgMzY3Ljk2NCA0OTYuNTAzIDM2NS4yIDQ4Ny44OTYgMzU5LjY3MUw0ODcuODk2IDM1OS42N0w0NjYuNDY5IDM0NS45MDVDNDU2Ljg3NSAzMzkuNzQyIDQ1Mi4wNzggMzM2LjY2IDQ1Mi4wNzggMzMyLjIxOEM0NTIuMDc4IDMyNy43NzcgNDU2Ljg3NSAzMjQuNjk1IDQ2Ni40NjkgMzE4LjUzMUw1MjYuNzgyIDI3OS43ODVDNTM1LjI5MSAyNzQuMzE5IDU0MC40MzUgMjY0LjkwMyA1NDAuNDM1IDI1NC43OTRDNTQwLjQzNSAyMzguMzg2IDUyNy4xMjUgMjI1LjA4NSA1MTAuNzA1IDIyNS4wODVIMjg5LjI5NUMyNzIuODc1IDIyNS4wODUgMjU5LjU2NSAyMzguMzg2IDI1OS41NjUgMjU0Ljc5NEMyNTkuNTY1IDI2NC45MDMgMjY0LjcwOSAyNzQuMzE5IDI3My4yMTggMjc5Ljc4NUw1MTMuMTggNDMzLjk0MUM1NDIuNDQxIDQ1Mi43MzggNTU3LjA3MSA0NjIuMTM3IDU2NS4wMzUgNDc2LjcxNkM1NzMgNDkxLjI5NCA1NzMgNTA4LjY3NSA1NzMgNTQzLjQzNlY1NzQuOTE1QzU3MyA1OTcuNjk3IDU3MyA2MDkuMDg4IDU2OC41NjMgNjE3Ljc4OUM1NjQuNjYxIDYyNS40NDQgNTU4LjQzNCA2MzEuNjY2IDU1MC43NzQgNjM1LjU2NkM1NDIuMDY3IDY0MCA1MzAuNjY4IDY0MCA1MDcuODcxIDY0MEgyOTIuMTI5QzI2OS4zMzIgNjQwIDI1Ny45MzMgNjQwIDI0OS4yMjYgNjM1LjU2NkMyNDEuNTY2IDYzMS42NjYgMjM1LjMzOSA2MjUuNDQ0IDIzMS40MzcgNjE3Ljc4OUMyMjcgNjA5LjA4OCAyMjcgNTk3LjY5NyAyMjcgNTc0LjkxNVY1NDMuNDM2QzIyNyA1MDguNjc1IDIyNyA0OTEuMjk0IDIzNC45NjUgNDc2LjcxNkMyNDEuMjQ0IDQ2NS4yMjIgMjU2LjQzMyA0NTMuODg2IDI3Ni45MTggNDQwLjM5MkMyODUuMzIyIDQzNC44NTYgMjg5LjUyNSA0MzIuMDg4IDI5NC4zNTcgNDMyLjA2QzI5OS4xOSA0MzIuMDMyIDMwMy40OTQgNDM0Ljc5NyAzMTIuMSA0NDAuMzI2TDMzMy41MjcgNDU0LjA5MUMzNDMuMTIyIDQ2MC4yNTQgMzQ3LjkxOSA0NjMuMzM2IDM0Ny45MTkgNDY3Ljc3OEMzNDcuOTE5IDQ3Mi4yMiAzNDMuMTIyIDQ3NS4zMDEgMzMzLjUyOCA0ODEuNDY1TDMzMy41MjcgNDgxLjQ2NUwyNzMuMjIgNTIwLjIwOEMyNjQuNzA5IDUyNS42NzUgMjU5LjU2NSA1MzUuMDkxIDI1OS41NjUgNTQ1LjIwMkMyNTkuNTY1IDU2MS42MTIgMjcyLjg3NyA1NzQuOTE1IDI4OS4yOTkgNTc0LjkxNUg1MTAuNzAxQzUyNy4xMjMgNTc0LjkxNSA1NDAuNDM1IDU2MS42MTIgNTQwLjQzNSA1NDUuMjAyQzU0MC40MzUgNTM1LjA5MSA1MzUuMjkxIDUyNS42NzUgNTI2Ljc4IDUyMC4yMDhMMjg2LjgyIDM2Ni4wNTNDMjU3LjU2IDM0Ny4yNTYgMjQyLjkyOSAzMzcuODU3IDIzNC45NjUgMzIzLjI3OUMyMjcgMzA4LjcgMjI3IDI5MS4zMTkgMjI3IDI1Ni41NThWMjI1LjA4NVoiIGZpbGw9IiNGRkZGRkYiLz4KPC9zdmc+Cg=="></a>
+  <a href="https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4"><img alt="Hugging Face RBA-MAGI-2-NVFP4" src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-RBA--MAGI--2--NVFP4-ff6f00"></a>
   <a href="https://huggingface.co/sand-ai/MAGI-2"><img alt="Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-MAGI--2-ffc107"></a>
   <a href="https://x.com/SandAI_HQ"><img alt="Twitter Follow"
     src="https://img.shields.io/badge/Twitter-Sand.ai-white?logo=x&logoColor=white"/></a>
@@ -114,6 +132,54 @@ ckpt/
 ```bash
 export MAGI2_CKPT_ROOT=/data/magi2-weights
 ```
+
+### Pre-Quantized NVFP4 Checkpoint (`DAGroup-PKU/RBA-MAGI-2-NVFP4`, 277.81 GiB)
+
+For **8x RTX PRO 6000 (96 GB)** zero-offload NVFP4 inference or **1x RTX PRO 6000 (96 GB)** single-card inference without waiting for online BF16-to-NVFP4 quantization, download [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4) (`37` `safetensors` shards + `configs.json`, `3.24x` smaller than the `965 GB` BF16 checkpoint):
+
+```bash
+hf download DAGroup-PKU/RBA-MAGI-2-NVFP4 --local-dir ckpt/RBA-MAGI-2-NVFP4
+```
+
+## Unified B300 & RTX PRO 6000 Backend Switch
+
+[`inference/pipeline/entry.py`](inference/pipeline/entry.py) and [`scripts/run_demo.sh`](scripts/run_demo.sh) auto-detect the GPU architecture (`--kernel-backend auto`) or accept an explicit `--kernel-backend` switch:
+
+```bash
+# 1. NVIDIA Blackwell B300 (8x SM103 GPUs) — select B300 kernel stack (`stack9`)
+torchrun --nproc_per_node=8 inference/pipeline/entry.py \
+    --kernel-backend b300 --b300-preset stack9 \
+    --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt --output output/
+
+#    Optional B300 step-cache reuse (`two` / `three` / `five`) + block-sparse overlay (`--sparse 30`):
+torchrun --nproc_per_node=8 inference/pipeline/entry.py \
+    --kernel-backend b300 --b300-step-cache three --sparse 30 \
+    --prompt "a red fox in snow" --seconds 10 --resolution 720p --fps 25 --output output/
+
+# 2. NVIDIA RTX PRO 6000 Blackwell (8x 96GB SM120 GPUs) — zero-offload NVFP4 / FP8
+torchrun --nproc_per_node=8 inference/pipeline/entry.py \
+    --kernel-backend pro6000 --quant nvfp4 --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
+    --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt --output output/
+
+# 3A. Single-Card 1x RTX PRO 6000 (96GB) — Full In-Memory Mode (NO NVMe I/O, >= 256 GB Host RAM)
+torchrun --nproc_per_node=1 inference/pipeline/entry.py \
+    --kernel-backend pro6000 --single-gpu --dram-mode in_memory \
+    --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
+    --prompt-file assets/sample_000.txt --seconds 10 --resolution 720p --fps 25 --output output/
+
+# 3B. Single-Card 1x RTX PRO 6000 (96GB) — 64G Host DRAM + Direct NVMe Streaming Mode (<= 28 GB Host RSS)
+torchrun --nproc_per_node=1 inference/pipeline/entry.py \
+    --kernel-backend pro6000 --single-gpu --dram-mode nvme_64g \
+    --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
+    --prompt-file assets/sample_000.txt --seconds 10 --resolution 720p --fps 25 --output output/
+```
+
+| Backend / DRAM Switch | Values | Description |
+| --- | --- | --- |
+| `--kernel-backend` (`--backend`) | `auto`, `b300`, `pro6000`, `hopper`, `upstream` | Select B300 (`SM100/SM103`), RTX PRO 6000 (`SM120`), Hopper (`SM90`), or reference kernels (`auto` detects by CUDA compute capability). |
+| `--dram-mode` | `auto`, `in_memory`, `nvme_64g` | Single-card PRO 6000 96GB Host DRAM policy: `in_memory` pins all offloaded NVFP4 shards in RAM with zero NVMe I/O; `nvme_64g` caps Host DRAM for 64 GB machines via direct NVMe `safetensors` byte-slice streaming + 3-stage sequential lifecycle. |
+| `--quant` | `auto`, `nvfp4`, `fp8`, `bf16` | Weight precision for PRO 6000 (`nvfp4` loads `DAGroup-PKU/RBA-MAGI-2-NVFP4` directly with zero online quantization). |
+| `--sparse` | `off`, `auto`, `30`, `20`, `12`, `8` | Enable `magi_sparse` block-sparse attention overlay on B300 (`SM100/SM103`). |
 
 ## Running inference
 

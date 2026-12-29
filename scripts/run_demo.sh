@@ -2,8 +2,10 @@
 # Generate the demo batch in assets/demo_samples.json with a single model load.
 #
 #   bash scripts/run_demo.sh
-#   RESOLUTION=540p FPS=12.5 bash scripts/run_demo.sh
-#   SAMPLES=my_samples.json bash scripts/run_demo.sh
+#   KERNEL_BACKEND=b300 bash scripts/run_demo.sh
+#   KERNEL_BACKEND=pro6000 QUANT_MODE=nvfp4 bash scripts/run_demo.sh
+#   GPUS=1 KERNEL_BACKEND=pro6000 DRAM_MODE=in_memory bash scripts/run_demo.sh
+#   GPUS=1 KERNEL_BACKEND=pro6000 DRAM_MODE=nvme_64g bash scripts/run_demo.sh
 
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -13,17 +15,27 @@ SEED=${SEED:-42}
 SAMPLES=${SAMPLES:-assets/demo_samples.json}
 RESOLUTION=${RESOLUTION:-720p}
 FPS=${FPS:-25}
+KERNEL_BACKEND=${KERNEL_BACKEND:-${MAGI2_KERNEL_BACKEND:-auto}}
+DRAM_MODE=${DRAM_MODE:-${MAGI2_DRAM_MODE:-auto}}
+QUANT_MODE=${QUANT_MODE:-${MAGI2_QUANT_MODE:-auto}}
+SPARSE_MODE=${SPARSE_MODE:-${MAGI2_SPARSE_MODE:-off}}
 
 export PYTHONPATH="${PWD}:${PYTHONPATH:-}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-16}
 
-GPUS=$(nvidia-smi -L 2>/dev/null | wc -l)
-[ "$GPUS" -eq 0 ] && GPUS=8
+if [ -z "${GPUS:-}" ]; then
+    GPUS=$(nvidia-smi -L 2>/dev/null | wc -l)
+    [ "$GPUS" -eq 0 ] && GPUS=8
+fi
 
-echo "[demo] $(date +%T) resolution=$RESOLUTION fps=$FPS samples=$SAMPLES"
+echo "[demo] $(date +%T) gpus=$GPUS backend=$KERNEL_BACKEND dram_mode=$DRAM_MODE quant=$QUANT_MODE sparse=$SPARSE_MODE resolution=$RESOLUTION fps=$FPS samples=$SAMPLES"
 
 exec torchrun --nnodes=1 --nproc_per_node="$GPUS" --rdzv-backend=c10d \
     --rdzv-endpoint="localhost:${MASTER_PORT:-29500}" \
     inference/pipeline/entry.py \
+    --kernel-backend "$KERNEL_BACKEND" \
+    --dram-mode "$DRAM_MODE" \
+    --quant "$QUANT_MODE" \
+    --sparse "$SPARSE_MODE" \
     --resolution "$RESOLUTION" --fps "$FPS" --seed "$SEED" --samples "$SAMPLES" --output "$OUTPUT_DIR"

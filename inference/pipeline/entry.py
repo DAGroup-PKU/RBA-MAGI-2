@@ -26,6 +26,14 @@ import os
 
 import torch.distributed as dist
 
+from inference.backends import (
+    DRAM_MODES,
+    KERNEL_BACKENDS,
+    QUANT_MODES,
+    SPARSE_MODES,
+    BackendOptions,
+    build_pipeline,
+)
 from inference.common.magi2_config import load_config
 from inference.infra import parallel
 from inference.pipeline.pipeline import ASPECT_RATIOS, FRAME_RATES, SIZES, Magi2Pipeline, Request
@@ -59,6 +67,63 @@ def parse_args():
     p.add_argument("--no-enhance", action="store_true", help="Skip prompt enhancement.")
     p.add_argument("--output", default="output", help="Output directory.")
     p.add_argument("--skip-existing", action="store_true", help="Skip samples whose mp4 exists (resume a batch).")
+    p.add_argument(
+        "--kernel-backend",
+        "--backend",
+        dest="kernel_backend",
+        choices=list(KERNEL_BACKENDS) + ["pro6000_ram", "pro6000_nvme", "sm120", "sm103", "sm90"],
+        default=os.environ.get("MAGI2_KERNEL_BACKEND", os.environ.get("MAGI2_BACKEND", "auto")),
+        help="Select hardware kernel backend: auto (default), b300 (SM100/SM103), pro6000 (SM120), hopper (SM90), or upstream.",
+    )
+    p.add_argument(
+        "--dram-mode",
+        choices=list(DRAM_MODES),
+        default=os.environ.get("MAGI2_DRAM_MODE", "auto"),
+        help="Single-card PRO 6000 (96GB) Host DRAM mode: 'in_memory' (full RAM, zero NVMe I/O) or 'nvme_64g' (64GB Host DRAM + direct NVMe streaming).",
+    )
+    p.add_argument(
+        "--quant",
+        choices=list(QUANT_MODES),
+        default=os.environ.get("MAGI2_QUANT_MODE", "auto"),
+        help="Weight quantization mode for PRO 6000: auto, nvfp4 (DAGroup-PKU/RBA-MAGI-2-NVFP4), fp8, or bf16.",
+    )
+    p.add_argument(
+        "--sparse",
+        choices=list(SPARSE_MODES),
+        default=os.environ.get("MAGI2_SPARSE_MODE", "off"),
+        help="Optional block-sparse attention tier: off (default), auto, 30, 20, 12, or 8.",
+    )
+    p.add_argument(
+        "--b300-preset",
+        default=os.environ.get("MAGI2_B300_PRESET", "stack9"),
+        help="B300 kernel stack preset (default: stack9).",
+    )
+    p.add_argument(
+        "--b300-step-cache",
+        default=os.environ.get("MAGI2_B300_CACHE", "dense"),
+        help="B300 request-scoped step reuse schedule: dense (default), one, two, three, or five.",
+    )
+    p.add_argument(
+        "--nvfp4-model-path",
+        default=os.environ.get("MAGI2_NVFP4_MODEL_PATH") or None,
+        help="Path to pre-quantized DAGroup-PKU/RBA-MAGI-2-NVFP4 directory (auto-detected under ckpt/ when omitted).",
+    )
+    p.add_argument(
+        "--nvme-cache-dir",
+        default=os.environ.get("MAGI2_NVME_CACHE_DIR") or None,
+        help="Local NVMe directory for staging online-packed shards when --dram-mode nvme_64g is used without offline NVFP4.",
+    )
+    p.add_argument(
+        "--resident-moe-layers",
+        type=int,
+        default=None,
+        help="Number of NVFP4 MoE layers kept permanently on GPU in single-card 96GB mode (default: auto = 2).",
+    )
+    p.add_argument(
+        "--single-gpu",
+        action="store_true",
+        help="Force single-GPU PRO 6000 96GB execution pipeline.",
+    )
     return p.parse_args()
 
 
@@ -99,8 +164,28 @@ def main():
     ec = config.evaluation_config
     if args.video_decoder:
         ec.video_decoder = args.video_decoder
-    pipeline = Magi2Pipeline(config, device)
 
+    dram_mode = args.dram_mode
+    if args.kernel_backend == "pro6000_ram" and dram_mode == "auto":
+        dram_mode = "in_memory"
+    elif args.kernel_backend == "pro6000_nvme" and dram_mode == "auto":
+        dram_mode = "nvme_64g"
+
+    backend_opts = BackendOptions(
+        kernel_backend=args.kernel_backend,
+        dram_mode=dram_mode,
+        quant_mode=args.quant,
+        sparse_mode=args.sparse,
+        b300_preset=args.b300_preset,
+        b300_step_cache=args.b300_step_cache,
+        nvfp4_model_path=args.nvfp4_model_path,
+        nvme_cache_dir=args.nvme_cache_dir,
+        resident_moe_layers=args.resident_moe_layers,
+        single_gpu=args.single_gpu,
+    )
+    pipeline = build_pipeline(config, device, backend_opts)
+
+    batch_jobs: list[tuple[Request, str]] = []
     for idx, sample in enumerate(_samples(args)):
         prompt = _prompt(sample["prompt_file"]) if sample.get("prompt_file") else sample.get("prompt")
         if not prompt:
@@ -125,7 +210,13 @@ def main():
             f"[magi2] sample {idx + 1} ({name}): {request.resolution} {request.aspect_ratio} {request.fps:g} fps "
             f"{request.seconds:g}s"
         )
-        pipeline.run(request, output_path)
+        batch_jobs.append((request, output_path))
+
+    if hasattr(pipeline, "run_batch"):
+        pipeline.run_batch(batch_jobs)
+    else:
+        for request, output_path in batch_jobs:
+            pipeline.run(request, output_path)
 
     if dist.is_initialized():
         dist.destroy_process_group()
