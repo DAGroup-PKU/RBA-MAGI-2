@@ -19,7 +19,11 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
-from .single_pro6000 import SingleCardPro6000Pipeline, resolve_nvfp4_checkpoint_dir
+from .single_pro6000 import (
+    SingleCardPro6000Pipeline,
+    resolve_audio_latent_stats_path,
+    resolve_nvfp4_checkpoint_dir,
+)
 
 
 def install_pro6000_kernels() -> None:
@@ -39,6 +43,7 @@ def load_pro6000_8gpu_model(
 ):
     """Load 40-layer 482B MAGI-2 across 8x RTX PRO 6000 GPUs (defaults to `nvfp4` via `RBA-MAGI-2-NVFP4` or online NVFP4)."""
     install_pro6000_kernels()
+    from inference.model import magi2 as m
     from . import sm120_quant as qmod
 
     resolved_q = (quant_mode or "nvfp4").strip().lower()
@@ -55,12 +60,19 @@ def load_pro6000_8gpu_model(
         else None
     )
     ckpt_src = str(offline_dir) if offline_dir is not None else model_path
-    return qmod.load_quantized_magi2(arch_config, ckpt_src, device, quant_mode=resolved_q)
+    return qmod.build_and_load_quantized_magi2(
+        m,
+        arch_config,
+        device,
+        quant_mode=resolved_q,
+        ckpt_dir=ckpt_src,
+    )
 
 
 __all__ = [
     "SingleCardPro6000Pipeline",
     "install_pro6000_kernels",
     "load_pro6000_8gpu_model",
+    "resolve_audio_latent_stats_path",
     "resolve_nvfp4_checkpoint_dir",
 ]

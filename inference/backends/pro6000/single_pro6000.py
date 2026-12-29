@@ -206,6 +206,38 @@ def resolve_nvfp4_checkpoint_dir(
     )
 
 
+def resolve_audio_latent_stats_path(ec: Any, explicit_nvfp4_path: Optional[str] = None) -> str:
+    """Locate `audio_latent_stats.safetensors` across `ec.audio_latent_stats_path` or `RBA-MAGI-2-NVFP4`."""
+    configured = getattr(ec, "audio_latent_stats_path", None)
+    if configured and os.path.isfile(configured):
+        return str(configured)
+
+    nvfp4_dir = resolve_nvfp4_checkpoint_dir(
+        getattr(ec, "model_path", ""),
+        explicit_nvfp4_path,
+        auto_download=False,
+    )
+    candidates: list[Path] = []
+    if nvfp4_dir is not None:
+        candidates.append(nvfp4_dir / "audio_latent_stats.safetensors")
+    if explicit_nvfp4_path:
+        candidates.append(Path(explicit_nvfp4_path) / "audio_latent_stats.safetensors")
+    env_p = os.environ.get("MAGI2_NVFP4_MODEL_PATH", "").strip()
+    if env_p:
+        candidates.append(Path(env_p) / "audio_latent_stats.safetensors")
+    mp = Path(getattr(ec, "model_path", ""))
+    candidates.extend([
+        mp / "audio_latent_stats.safetensors",
+        mp.parent / "RBA-MAGI-2-NVFP4" / "audio_latent_stats.safetensors",
+        mp.parent / "MAGI-2-NVFP4" / "audio_latent_stats.safetensors",
+        mp.parent / "base" / "audio_latent_stats.safetensors",
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return str(configured or candidates[0])
+
+
 def _install_single_gpu_chunked_ops() -> None:
     """Chunk long-sequence (`L = 94K..229K`) single-GPU elementwise/norm/mHC intermediates so transient VRAM <= 2 GiB."""
     if getattr(m, "_rba_single_pro6000_chunked", False):
@@ -667,30 +699,15 @@ class SingleCardPro6000Pipeline:
         avail_gib = _host_mem_available_gib()
         resolved = ("in_memory" if avail_gib >= 260.0 else "nvme_64g") if dram_mode == "auto" else dram_mode
         self.resolved_dram_mode = resolved
-        # Keep text encoder + 230 GiB pinned MoE co-resident only when >= 310 GiB RAM is available;
-        # on 256-300 GiB machines, `in_memory` still runs zero-NVMe DiT by isolating text encode first!
-        self._keep_warm = bool(self.resolved_dram_mode == "in_memory" and avail_gib >= 310.0)
-
+        # On a single 96 GiB GPU, Qwen3.5-27B (~54 GiB) and the 40L NVFP4 DiT (~52+ GiB) cannot
+        # co-reside in VRAM simultaneously, so always run the clean 3-phase Encode -> Denoise -> Decode
+        # lifecycle (while still keeping all offloaded MoE shards pinned in Host RAM in `in_memory` mode).
+        self._keep_warm = False
         self._persistent_engine: Optional[SingleCardNVFP4Engine] = None
         self._text_encoder: Optional[JointTextEncoder] = None
         self._vae = None
         self._turbo_vae = None
         self._audio_vae: Optional[AudioVAE] = None
-
-        if self._keep_warm:
-            self._persistent_engine = SingleCardNVFP4Engine(
-                config,
-                device,
-                dram_mode="in_memory",
-                nvfp4_model_path=nvfp4_model_path,
-                nvme_cache_dir=nvme_cache_dir,
-                resident=resident,
-            )
-            self._text_encoder = JointTextEncoder(self.ec.txt_model_path, device, offload=True)
-            self._vae = get_vae2_2(self.ec.vae_model_path, device, weight_dtype=torch.float32)
-            if self.ec.video_decoder == "turbo":
-                self._turbo_vae = get_turbo_vaed(self.ec.turbo_vae_model_path, device, torch.bfloat16)
-            self._audio_vae = AudioVAE(self.ec.audio_vae_model_path, self.ec.audio_latent_stats_path, device)
 
     @torch.no_grad()
     def _encode_one_condition(
@@ -819,13 +836,17 @@ class SingleCardPro6000Pipeline:
                 self.run(req, out_p)
             return
 
-        # Sequential 3-phase lifecycle (always used in `nvme_64g` for <=28 GiB Host RSS, and in `in_memory` when RAM < 310 GiB):
+        # Ensure NVFP4 checkpoint is resolved/downloaded before AudioVAE looks for audio_latent_stats.safetensors
+        resolve_nvfp4_checkpoint_dir(self.ec.model_path, self.nvfp4_model_path, auto_download=True)
+        audio_stats = resolve_audio_latent_stats_path(self.ec, self.nvfp4_model_path)
+
+        # Sequential 3-phase lifecycle (keeps peak VRAM <= 80 GiB on 96 GiB PRO 6000 in both `in_memory` & `nvme_64g`):
         mode_tag = self.resolved_dram_mode
         print_rank_0(f"[pro6000-1gpu:{mode_tag}] Phase 1/3: Encoding {len(items)} request(s) with isolated Qwen3.5-27B...")
         te = JointTextEncoder(self.ec.txt_model_path, self.device, offload=False)
         need_media_vae = any(req.image is not None or bool(req.reference_groups) for req, _ in items)
         vae = get_vae2_2(self.ec.vae_model_path, self.device, weight_dtype=torch.float32) if need_media_vae else None
-        aud_vae = AudioVAE(self.ec.audio_vae_model_path, self.ec.audio_latent_stats_path, self.device) if need_media_vae else None
+        aud_vae = AudioVAE(self.ec.audio_vae_model_path, audio_stats, self.device) if need_media_vae else None
         encoded: list[tuple[Request, str, dict[str, Any], int, int]] = []
         for req, out_p in items:
             cond, w, h = self._encode_one_condition(req, te, vae, aud_vae)
@@ -857,7 +878,7 @@ class SingleCardPro6000Pipeline:
         print_rank_0(f"[pro6000-1gpu:{mode_tag}] Phase 3/3: Decoding {len(denoised)} video/audio clip(s) to MP4...")
         turbo_vae = get_turbo_vaed(self.ec.turbo_vae_model_path, self.device, torch.bfloat16) if self.ec.video_decoder == "turbo" else None
         wan_vae = None if self.ec.video_decoder == "turbo" else get_vae2_2(self.ec.vae_model_path, self.device, weight_dtype=torch.float32)
-        aud_dec = AudioVAE(self.ec.audio_vae_model_path, self.ec.audio_latent_stats_path, self.device)
+        aud_dec = AudioVAE(self.ec.audio_vae_model_path, audio_stats, self.device)
         for req, out_p, v_lat, a_lat in denoised:
             self._decode_and_save(v_lat, a_lat, req.fps, out_p, turbo_vae, wan_vae, aud_dec)
         del turbo_vae, wan_vae, aud_dec, denoised
@@ -865,16 +886,13 @@ class SingleCardPro6000Pipeline:
         torch.cuda.empty_cache()
 
     def generate(self, request: Request) -> tuple[np.ndarray, np.ndarray]:
-        if self._keep_warm:
-            assert self._persistent_engine is not None and self._text_encoder is not None and self._audio_vae is not None
-            cond, w, h = self._encode_one_condition(request, self._text_encoder, self._vae, self._audio_vae)
-            v_lat, a_lat = self._denoise_one(self._persistent_engine, request, cond, w, h)
-            return self._decode_and_save(v_lat, a_lat, request.fps, None, self._turbo_vae, self._vae, self._audio_vae)
+        resolve_nvfp4_checkpoint_dir(self.ec.model_path, self.nvfp4_model_path, auto_download=True)
+        audio_stats = resolve_audio_latent_stats_path(self.ec, self.nvfp4_model_path)
 
         te = JointTextEncoder(self.ec.txt_model_path, self.device, offload=False)
         need_media = request.image is not None or bool(request.reference_groups)
         vae = get_vae2_2(self.ec.vae_model_path, self.device, weight_dtype=torch.float32) if need_media else None
-        aud_enc = AudioVAE(self.ec.audio_vae_model_path, self.ec.audio_latent_stats_path, self.device) if need_media else None
+        aud_enc = AudioVAE(self.ec.audio_vae_model_path, audio_stats, self.device) if need_media else None
         cond, w, h = self._encode_one_condition(request, te, vae, aud_enc)
         del te, vae, aud_enc
         gc.collect()
@@ -898,7 +916,7 @@ class SingleCardPro6000Pipeline:
 
         turbo_vae = get_turbo_vaed(self.ec.turbo_vae_model_path, self.device, torch.bfloat16) if self.ec.video_decoder == "turbo" else None
         wan_vae = None if self.ec.video_decoder == "turbo" else get_vae2_2(self.ec.vae_model_path, self.device, weight_dtype=torch.float32)
-        aud_dec = AudioVAE(self.ec.audio_vae_model_path, self.ec.audio_latent_stats_path, self.device)
+        aud_dec = AudioVAE(self.ec.audio_vae_model_path, audio_stats, self.device)
         out = self._decode_and_save(v_lat, a_lat, request.fps, None, turbo_vae, wan_vae, aud_dec)
         del turbo_vae, wan_vae, aud_dec
         gc.collect()

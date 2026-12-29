@@ -692,8 +692,18 @@ def install_override(m: Any, bf16_mod: Any) -> None:
 
         sinks = _get_local_sinks(self, ws, p_mod.rank())
         raw = _dispatch_attn_sinks(q, k, v, sinks, ctx.valid)
+        del q, k, v
         out = p_mod.head_to_seq(raw)
+        del raw
+        if rows > 32768:
+            y = torch.empty((rows, H * D), device=out.device, dtype=torch.bfloat16)
+            for r0 in range(0, rows, 16384):
+                r1 = min(rows, r0 + 16384)
+                y[r0:r1] = (out[ctx.perm[r0:r1]].float() * gate[r0:r1].float()[..., None]).flatten(1).bfloat16()
+            del out, gate
+            return self.linear_proj(y, ctx.sizes)
         out = (out[ctx.perm].float() * gate.float()[..., None]).flatten(1).bfloat16()
+        del gate
         return self.linear_proj(out, ctx.sizes)
 
     m.Attention.forward = cg_attn_forward

@@ -356,51 +356,178 @@ class B300AcceleratedPipeline(Magi2Pipeline):
 
 
 class Pro6000MultiGPUPipeline(Magi2Pipeline):
-    """8x RTX PRO 6000 (`SM120`, 96 GiB) zero-offload NVFP4 / FP8 distributed pipeline."""
+    """8x RTX PRO 6000 (`SM120`, 96 GiB) zero-offload NVFP4 / FP8 distributed pipeline.
+
+    Uses a 3-phase Encode -> Denoise -> Decode lifecycle so Qwen3.5-27B (~54 GiB) never co-resides
+    in 96 GiB VRAM with the 40-layer 482B NVFP4/FP8 transformer (~52-60 GiB/GPU).
+    """
 
     def __init__(self, config: Magi2Config, device: torch.device, opts: BackendOptions) -> None:
-        from inference.infra.peer_weights import PeerWeights
+        ec = config.evaluation_config
+        self.config, self.ec, self.device = config, ec, device
+        self._opts = opts
+        self._eff_quant = "nvfp4" if (opts.quant_mode or "auto").strip().lower() in ("auto", "") else opts.quant_mode
+        self.model = None
+        self.text_encoder = None
+        self.vae = None
+        self.turbo_vae = None
+        self.audio_vae = None
+        self.peer_weights = None
+        print_rank_0(
+            f"[pro6000-8gpu] Ready (quant={self._eff_quant!r}, 3-phase 96 GiB VRAM-safe lifecycle)"
+        )
+
+    def _run_three_phase(
+        self,
+        items: list[tuple[Request, Optional[str]]],
+    ) -> list[Optional[tuple[Any, Any]]]:
+        import gc
         from inference.model.ear_vae import AudioVAE
         from inference.model.text_encoder import JointTextEncoder
         from inference.model.turbo_vaed import get_turbo_vaed
         from inference.model.vae2_2 import get_vae2_2
-        from .pro6000 import load_pro6000_8gpu_model
-
-        ec = config.evaluation_config
-        self.config, self.ec, self.device = config, ec, device
-        eff_quant = "nvfp4" if (opts.quant_mode or "auto").strip().lower() in ("auto", "") else opts.quant_mode
-        print_rank_0(f"[pro6000-8gpu] Loading 40L 482B transformer (quant={eff_quant!r})")
-        self.model = load_pro6000_8gpu_model(
-            config.arch_config,
-            ec.model_path,
-            device,
-            quant_mode=eff_quant,
-            nvfp4_model_path=opts.nvfp4_model_path,
+        from .pro6000 import (
+            load_pro6000_8gpu_model,
+            resolve_audio_latent_stats_path,
+            resolve_nvfp4_checkpoint_dir,
         )
 
-        if hasattr(Magi2Pipeline, "_decode_video_turbo"):
+        if not items:
+            return []
+
+        dev, ec = self.device, self.ec
+        for req, _ in items:
+            if req.resolution not in SIZES:
+                raise ValueError(f"resolution {req.resolution!r} not in {list(SIZES)}")
+            if req.aspect_ratio not in ASPECT_RATIOS:
+                raise ValueError(f"aspect ratio {req.aspect_ratio!r} not in {list(ASPECT_RATIOS)}")
+            if req.fps not in FRAME_RATES:
+                raise ValueError(f"fps {req.fps!r} not in {list(FRAME_RATES)}")
+
+        # Ensure NVFP4 checkpoint (including audio_latent_stats.safetensors) is present locally first.
+        if self._eff_quant == "nvfp4":
+            resolve_nvfp4_checkpoint_dir(ec.model_path, self._opts.nvfp4_model_path, auto_download=True)
+        audio_stats = resolve_audio_latent_stats_path(ec, self._opts.nvfp4_model_path)
+
+        # Phase 1: Isolated Rank-0 Qwen3.5-27B (+ media VAEs if I2V/R2V) encoding -> broadcast -> free
+        print_rank_0(f"[pro6000-8gpu] Phase 1/3: Encoding {len(items)} request(s) on rank 0 (Qwen3.5-27B)...")
+        encoded_batch: list[tuple[Request, Optional[str], dict[str, Any], int, int]] = []
+        if parallel.is_main():
+            self.text_encoder = JointTextEncoder(ec.txt_model_path, dev, offload=False)
+            need_media = any(req.image is not None or bool(req.reference_groups) for req, _ in items)
+            self.vae = get_vae2_2(ec.vae_model_path, dev, weight_dtype=torch.float32) if need_media else None
+            self.audio_vae = AudioVAE(ec.audio_vae_model_path, audio_stats, dev) if need_media else None
+            conds = []
+            for req, _ in items:
+                w, h = SIZES[req.resolution][req.aspect_ratio]
+                conds.append((self._encode_conditions(req, w, h), w, h))
+            self.text_encoder = None
             self.vae = None
-            self.text_encoder = JointTextEncoder(ec.txt_model_path, device, offload=ec.offload_text_encoder)
-            self.turbo_vae = (
-                get_turbo_vaed(ec.turbo_vae_model_path, device, torch.bfloat16)
-                if ec.video_decoder == "turbo"
-                else None
-            )
-            if parallel.is_main():
-                self.audio_vae = AudioVAE(ec.audio_vae_model_path, ec.audio_latent_stats_path, device)
-            self.peer_weights = None
+            self.audio_vae = None
+            gc.collect()
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
         else:
-            if parallel.is_main():
-                self.text_encoder = JointTextEncoder(ec.txt_model_path, device, offload=ec.offload_text_encoder)
-                self.vae = get_vae2_2(ec.vae_model_path, device, weight_dtype=torch.float32)
-                if ec.video_decoder == "turbo":
-                    self.turbo_vae = get_turbo_vaed(ec.turbo_vae_model_path, device, torch.bfloat16)
-                self.audio_vae = AudioVAE(ec.audio_vae_model_path, ec.audio_latent_stats_path, device)
-            self.peer_weights = None
-            if ec.offload_text_encoder and parallel.world_size() > 1 and device.type == "cuda":
-                self.peer_weights = PeerWeights(self.text_encoder.model if parallel.is_main() else None, device)
+            conds = None
+
+        conds = parallel.broadcast_object(conds)
+        for (req, out_p), (cond, w, h) in zip(items, conds):
+            encoded_batch.append((req, out_p, cond, w, h))
         parallel.barrier()
-        print_mem_info_rank_0("[pro6000-8gpu] models loaded")
+
+        # Phase 2: Load 40L 482B NVFP4/FP8 transformer across 8x PRO 6000 & denoise all requests
+        print_rank_0(f"[pro6000-8gpu] Phase 2/3: Loading 40L 482B transformer (quant={self._eff_quant!r}) & denoising...")
+        self.model = load_pro6000_8gpu_model(
+            self.config.arch_config,
+            ec.model_path,
+            dev,
+            quant_mode=self._eff_quant,
+            nvfp4_model_path=self._opts.nvfp4_model_path,
+        )
+        print_mem_info_rank_0("[pro6000-8gpu] transformer loaded")
+
+        denoised: list[tuple[Request, Optional[str], Optional[torch.Tensor], Optional[torch.Tensor]]] = []
+        try:
+            for req, out_p, cond, w, h in encoded_batch:
+                T, A = latent_lengths(req.seconds, req.fps, ec.vae_stride[0])
+                grid = (T, h // ec.vae_stride[1], w // ec.vae_stride[2])
+                refs = References(
+                    audios=[t.to(dev) for t in cond["ref_audios"]],
+                    images=[t.to(dev) for t in cond["ref_images"]],
+                    videos=[t.to(dev) for t in cond["ref_videos"]],
+                    audio_parents=cond["audio_parents"],
+                )
+                seq = Sequence(
+                    ec.data_proxy_config,
+                    grid=grid,
+                    fps=req.fps,
+                    stride=ec.vae_stride[0],
+                    audio_len=A,
+                    text=cond["text"].to(dev),
+                    refs=refs,
+                    device=dev,
+                )
+                print_rank_0(
+                    f"[pro6000-8gpu] {w}x{h} @ {req.fps:g} fps, {T} video / {A} audio latents, {seq.valid} tokens, seed {req.seed}"
+                )
+                video, audio = denoise(
+                    self.model,
+                    seq,
+                    video=sample_noise((1, ec.z_dim, *grid), seed=req.seed, stream="base_video", device=dev)[0],
+                    audio=sample_noise((1, A, 64), seed=req.seed, stream="base_audio", device=dev)[0],
+                    first_frame=None if cond["first_frame"] is None else cond["first_frame"].to(dev),
+                    steps=ec.num_inference_steps,
+                    video_shift=ec.shift,
+                    audio_shift=ec.audio_shift,
+                )
+                del seq
+                denoised.append((req, out_p, video.cpu() if parallel.is_main() else None, audio.cpu() if parallel.is_main() else None))
+                del video, audio
+            print_mem_info_rank_0("[pro6000-8gpu] denoising done")
+        finally:
+            self.model = None
+            gc.collect()
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+        parallel.barrier()
+
+        # Phase 3: Rank-0 TurboVAED / Wan2.2_VAE + EAR_VAE decode & save MP4
+        print_rank_0(f"[pro6000-8gpu] Phase 3/3: Decoding {len(denoised)} clip(s) on rank 0...")
+        results: list[Optional[tuple[Any, Any]]] = []
+        if parallel.is_main():
+            self.turbo_vae = get_turbo_vaed(ec.turbo_vae_model_path, dev, torch.bfloat16) if ec.video_decoder == "turbo" else None
+            self.vae = None if ec.video_decoder == "turbo" else get_vae2_2(ec.vae_model_path, dev, weight_dtype=torch.float32)
+            self.audio_vae = AudioVAE(ec.audio_vae_model_path, audio_stats, dev)
+            try:
+                for req, out_p, v_lat, a_lat in denoised:
+                    assert v_lat is not None and a_lat is not None
+                    frames = self._decode_video(v_lat.to(dev), tail_frames(req.fps))
+                    waveform = self._decode_audio(a_lat.to(dev))
+                    if out_p is not None:
+                        save_video(out_p, frames, req.fps, waveform, self.audio_vae.sample_rate)
+                        print_rank_0(f"[magi2] saved {out_p}")
+                    results.append((frames, waveform))
+            finally:
+                self.turbo_vae = None
+                self.vae = None
+                self.audio_vae = None
+                gc.collect()
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+        else:
+            results = [None] * len(denoised)
+        parallel.barrier()
+        return results
+
+    def run_batch(self, items: list[tuple[Request, str]]) -> None:
+        self._run_three_phase([(req, out_p) for req, out_p in items])
+
+    @torch.no_grad()
+    def generate(self, request: Request):
+        return self._run_three_phase([(request, None)])[0]
+
+    def run(self, request: Request, output_path: str) -> None:
+        self._run_three_phase([(request, output_path)])
 
 
 def build_pipeline(config: Magi2Config, device: torch.device, opts: BackendOptions):

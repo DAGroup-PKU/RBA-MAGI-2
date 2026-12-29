@@ -2008,7 +2008,7 @@ def build_and_load_quantized_magi2(
     offline_dir: Optional[Path] = None
     if (
         quant_mode == "nvfp4"
-        and moe_target_mode in ("sm120_ptx", "nvfp4")
+        and moe_target_mode in ("sm120_ptx", "nvfp4", "nvfp4_b16")
         and os.environ.get("MAGI2_USE_OFFLINE_NVFP4", "1") == "1"
         and not calib_active
     ):
@@ -2198,3 +2198,16 @@ def build_and_load_quantized_magi2(
     moe_plans.clear()
     torch.cuda.empty_cache()
     return model.eval()
+
+
+@torch.no_grad()
+def load_quantized_magi2(
+    config,
+    ckpt_dir: str,
+    device: torch.device,
+    *,
+    quant_mode: str = "nvfp4",
+):
+    """Convenience wrapper matching `load_model(config, ckpt_dir, device)`."""
+    from inference.model import magi2 as m
+    return build_and_load_quantized_magi2(m, config, device, quant_mode=quant_mode, ckpt_dir=ckpt_dir)

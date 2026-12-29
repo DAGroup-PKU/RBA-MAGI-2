@@ -1,6 +1,7 @@
 diffusers==0.38.0
 einops>=0.8.0
 flash-attn>=2.7.4
+huggingface_hub>=0.24.0
 imageio[ffmpeg]==2.37.3
 numpy>=1.26.0
 openai>=2.0.0
