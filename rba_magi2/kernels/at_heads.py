@@ -1,5 +1,7 @@
-"""Force per-head query tiles for dense attention. Preserve LSE and FP32 sinks."""
-from .attnopt import _qkv, _finish
+"""Force per-head query tiles for dense attention. Preserve LSE and FP32 sinks.
+Supports optional bit-exact AGY v4/v5 FA4 load balancing via `attnopt.use_fa4_rebalancer`.
+"""
+from .attnopt import _attend_packed_rebalanced, _finish, _qkv, get_fa4_rebalancer
 
 
 def install(m, *, pack_gqa=False):
@@ -12,6 +14,14 @@ def install(m, *, pack_gqa=False):
             return fallback(self, x, rope, ctx)
         x = self.pre_norm(x, ctx.sizes)
         rows = x.shape[0]
+        rebal = get_fa4_rebalancer() if pack_gqa else None
+        if rebal is not None:
+            q, kv, g, staged_ex = _qkv(self, x, rope, ctx, p.world_size(), fa4_rebalancer=rebal, return_staged=True)
+            y = _attend_packed_rebalanced(
+                q, kv[:ctx.valid], g, ctx, self.sinks, p.rank(),
+                fa4_rebalancer=rebal, staged_ex=staged_ex, pack_gqa=pack_gqa,
+            )
+            return self.linear_proj(y, ctx.sizes)
         q, kv, g = _qkv(self, x, rope, ctx, p.world_size())
         k, v = kv[None, :ctx.valid].split((8, 8), 2)
         o, lse = flash_attn_func(q[None], k, v, return_lse=True, pack_gqa=pack_gqa)

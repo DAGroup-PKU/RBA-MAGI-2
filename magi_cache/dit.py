@@ -94,7 +94,8 @@ class VideoCorrection:
     """
     def __init__(self, video, rows, steps):
         self.video, self.rows = video, rows
-        self.t = [7*(steps-i)/(steps+6*(steps-i)) for i in range(steps+1)]
+        s = getattr(video.plan, "video_shift", 7.0)
+        self.t = [s * (steps - i) / (steps + (s - 1.0) * (steps - i)) for i in range(steps + 1)]
         self.before = None
         self.pending = []
 

@@ -92,23 +92,39 @@ def _neon(owner, seq):
 
 
 @contextmanager
-def s8_scope(owner, seq, plan, cache_stats, mode, spec):
+def s8_scope(owner, seq, plan, cache_stats, mode, spec, *, fa4_rebalancer=None):
     from magi_cache.dit import cached
+    from magi_cache.sharded_hybrid import HybridPlan, agy_hybrid_cached
+
+    is_hybrid = isinstance(plan, HybridPlan)
     if mode != "protect":
         from magi_sparse import activate
-        with cached(owner.model, seq, 16, plan, stats=cache_stats), activate(owner.model, seq, spec) as stats:
+        cache_cm = (
+            agy_hybrid_cached(owner.model, seq, 16, plan, stats=cache_stats, fa4_rebalancer=fa4_rebalancer)
+            if is_hybrid
+            else cached(owner.model, seq, 16, plan, stats=cache_stats)
+        )
+        with cache_cm, activate(owner.model, seq, spec) as stats:
             yield stats
         return
     from .overlay import overlay
-    if (plan.skip, plan.front, plan.back, plan.order, plan.gain, plan.feedback) != (SKIP, 2, 2, 1, .65, .7):
+    if is_hybrid:
+        if plan.skip != SKIP or not (0 <= plan.front <= 2 and 0 <= plan.back <= 2):
+            raise ValueError("Protect requires the S8 skip schedule with 0 <= front, back <= 2")
+    elif (plan.skip, plan.front, plan.back, plan.order, plan.gain, plan.feedback) != (SKIP, 2, 2, 1, .65, .7):
         raise ValueError("Protect requires the S8 plan")
     if len(owner.model.block.layers) != 40:
         raise ValueError("Protect requires 40 transformer layers")
     table = budget(seq.V)
     stats = {}
     with _neon(owner, seq) as impl:
-        with cached(owner.model, seq, 16, plan, stats=cache_stats):
-            with overlay(owner.model, seq, table, stats, 'spread'):
+        cache_cm = (
+            agy_hybrid_cached(owner.model, seq, 16, plan, stats=cache_stats, fa4_rebalancer=fa4_rebalancer)
+            if is_hybrid
+            else cached(owner.model, seq, 16, plan, stats=cache_stats)
+        )
+        with cache_cm:
+            with overlay(owner.model, seq, table, stats, 'spread', front=plan.front):
                 yield stats
         if (cache_stats.get("cache_dit_hits") != list(SKIP) or stats.get("visits") != len(KEYS)
                 or (impl is not None and impl.n != 36 * (16 - len(SKIP)))):

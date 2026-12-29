@@ -1,6 +1,7 @@
 """CPU smoke test for the unified B300 entry, without weights or GPU execution."""
 import torch
-from magi_cache.dit import Plan,Residual
+from magi_cache.dit import Plan, Residual
+from magi_cache.sharded_hybrid import HybridPlan, LambdaVideoResidual, ShardedPackedKV
 from magi_sparse.protect import SKIP
 import inference.backends as b
 from inference.model import magi2 as m
@@ -14,15 +15,65 @@ from magi_sparse import protect
 from torch import nn
 
 def residual_test():
-    for n in (0,32):
-        r=Residual(Plan(SKIP,gain=.65,feedback=.7),16)
+    for n in (0, 32):
+        r = LambdaVideoResidual(HybridPlan(SKIP, front=0, back=0, video_coeff=0.70, max_ratio=1.5, feedback=0.50), 16)
         for i in range(16):
-            x=torch.ones(n,3,dtype=torch.bfloat16)
-            if r.begin(x):assert torch.isfinite(r.predict(x)).all()
-            elif i<14:r.update(x,x+i)
-        assert list(r.manager.get_cached_steps())==list(SKIP)
+            x = torch.ones(n, 3, dtype=torch.bfloat16)
+            if r.begin(x):
+                assert torch.isfinite(r.predict(x)).all()
+            elif i < 14:
+                r.update(x, x + i)
+        assert r.hits == list(SKIP)
         r.close()
-    print("Cache-DiT verified")
+    print("LambdaVideoResidual (AGY-Hybrid-ShardedKV) verified")
+    try:
+        import cache_dit  # noqa: F401
+        has_cache_dit = True
+    except ImportError:
+        has_cache_dit = False
+    if has_cache_dit:
+        for n in (0, 32):
+            r = Residual(Plan(SKIP, gain=.65, feedback=.7), 16)
+            for i in range(16):
+                x = torch.ones(n, 3, dtype=torch.bfloat16)
+                if r.begin(x):
+                    assert torch.isfinite(r.predict(x)).all()
+                elif i < 14:
+                    r.update(x, x + i)
+            assert list(r.manager.get_cached_steps()) == list(SKIP)
+            r.close()
+        print("Legacy Cache-DiT verified")
+
+
+def waterfill_test():
+    from rba_magi2.kernels.attn_fa4_rebalance_v4 import compute_waterfill_plan
+    from rba_magi2.kernels.attn_fa4_rebalance_v5 import compute_waterfill_from_rates
+
+    fa_ms = [520.0, 480.0, 515.0, 475.0, 505.0, 485.0, 495.0, 470.0]
+    rows = 28520
+    plan4 = compute_waterfill_plan(fa_ms, rows)
+    assert plan4
+    donors = {d for d, _, _ in plan4}
+    receivers = {r for _, r, _ in plan4}
+    assert donors.isdisjoint(receivers)
+    assert all(amt % 32 == 0 and amt > 0 for _, _, amt in plan4)
+    rates = [rows / t for t in fa_ms]
+    plan5 = compute_waterfill_from_rates(rates, rows, beta=0.85)
+    assert plan5
+    assert {d for d, _, _ in plan5}.isdisjoint({r for _, r, _ in plan5})
+    print("AGY v4/v5 FA4 water-filling planner verified")
+
+
+class FakeWork:
+    def wait(self):
+        return None
+
+
+def fake_all_gather(dst, src, async_op=False):
+    reps = dst.shape[0] // src.shape[0]
+    for i in range(reps):
+        dst[i * src.shape[0] : (i + 1) * src.shape[0]].copy_(src)
+    return FakeWork() if async_op else None
 
 
 class Attention(nn.Module):
@@ -70,7 +121,7 @@ def no_moe(owner,seq):
     yield None
 
 def backend_test():
-    # Exercise the entry, real Sequence, cache manager and layer bindings.
+    # Exercise the entry, real Sequence, AGY-Hybrid-ShardedKV (F0B0) and layer bindings.
     # The toy model has no trained weights. GPU math and collectives are stubbed.
     engine=object.__new__(b.B300AcceleratedPipeline)
     engine.ec=NS(vae_stride=(4,16,16),z_dim=48,num_inference_steps=16,
@@ -82,11 +133,17 @@ def backend_test():
     engine._decode_audio=lambda x:x
     layers=engine.model.block.layers
     with patch.object(b.parallel,'world_size',return_value=8), patch.object(b.parallel,'broadcast_object',lambda x:x), \
-         patch.object(b.parallel,'gather_rows',lambda x:torch.cat([x]*8)),patch.object(torch.distributed,'broadcast',lambda x,**k:x.fill_(1)), \
+         patch.object(b.parallel,'gather_rows',lambda x:torch.cat([x]*8)), \
+         patch.object(torch.distributed,'broadcast',lambda x,**k:x.fill_(1)), \
+         patch.object(torch.distributed,'all_gather_into_tensor',fake_all_gather), \
          patch.object(torch.cuda,'get_device_capability',return_value=(10,3)),patch.object(b,'print_mem_info_rank_0',lambda *a:None), \
          patch.object(b,'denoise',trajectory),patch.object(b,'sample_noise',lambda *a,**k: [None]), \
-         patch.object(protect,'_neon',no_moe),patch.object(PackedKV,'project',project), \
-         patch.object(PackedKV,'attend',lambda self,q,*a:q),patch.object(ov.Predictor,'prepare',lambda *a:None), \
+         patch.object(protect,'_neon',no_moe), \
+         patch.object(ShardedPackedKV,'project',project), \
+         patch.object(ShardedPackedKV,'attend',lambda self,q,*a:q), \
+         patch.object(PackedKV,'project',project), \
+         patch.object(PackedKV,'attend',lambda self,q,*a:q), \
+         patch.object(ov.Predictor,'prepare',lambda *a:None), \
          patch.object(ov,'route',lambda *a:None),patch.object(ov,'apply',lambda p,sel,q,*a:q):
         for seconds,res,aspect,fps,txt in [(4,'720p','16:9',25.,925),(10,'720p','16:9',25.,925),
                                           (6.25,'540p','1:1',12.5,347),(7,'720p','9:16',25.,1024)]:
@@ -98,7 +155,7 @@ def backend_test():
             assert grid==(t,h//16,w//16) and a==audio
             assert engine.model.block.layers is layers
             assert not engine.model._forward_hooks and all('forward' not in vars(x.attention) for x in layers)
-    print('Passed four complete 16-step CPU backend flows with mock math and real Cache-DiT')
+    print('Passed four complete 16-step CPU backend flows with AGY-Hybrid-ShardedKV (F0B0) + Protect')
 
 def binding_test():
     # Exercise the actual instance binding and restoration without CUDA.
@@ -130,5 +187,6 @@ def binding_test():
 
 if __name__=='__main__':
     residual_test()
+    waterfill_test()
     binding_test()
     backend_test()
