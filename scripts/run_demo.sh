@@ -6,6 +6,9 @@
 #   KERNEL_BACKEND=pro6000 QUANT_MODE=nvfp4 bash scripts/run_demo.sh
 #   GPUS=1 KERNEL_BACKEND=pro6000 DRAM_MODE=in_memory bash scripts/run_demo.sh
 #   GPUS=1 KERNEL_BACKEND=pro6000 DRAM_MODE=nvme_64g bash scripts/run_demo.sh
+#   GPUS=4 KERNEL_BACKEND=hopper HOPPER_TIER=fp8_4g bash scripts/run_demo.sh
+#   GPUS=2 KERNEL_BACKEND=hopper HOPPER_TIER=w4_2g bash scripts/run_demo.sh
+#   GPUS=1 KERNEL_BACKEND=hopper HOPPER_TIER=extreme_1g bash scripts/run_demo.sh
 
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -18,6 +21,7 @@ FPS=${FPS:-25}
 KERNEL_BACKEND=${KERNEL_BACKEND:-${MAGI2_KERNEL_BACKEND:-auto}}
 DRAM_MODE=${DRAM_MODE:-${MAGI2_DRAM_MODE:-auto}}
 QUANT_MODE=${QUANT_MODE:-${MAGI2_QUANT_MODE:-auto}}
+HOPPER_TIER=${HOPPER_TIER:-${MAGI2_LOWGPU_TIER:-auto}}
 SPARSE_MODE=${SPARSE_MODE:-${MAGI2_SPARSE_MODE:-auto}}
 
 export PYTHONPATH="${PWD}:${PYTHONPATH:-}"
@@ -29,7 +33,7 @@ if [ -z "${GPUS:-}" ]; then
     [ "$GPUS" -eq 0 ] && GPUS=8
 fi
 
-echo "[demo] $(date +%T) gpus=$GPUS backend=$KERNEL_BACKEND dram_mode=$DRAM_MODE quant=$QUANT_MODE sparse=$SPARSE_MODE resolution=$RESOLUTION fps=$FPS samples=$SAMPLES"
+echo "[demo] $(date +%T) gpus=$GPUS backend=$KERNEL_BACKEND dram_mode=$DRAM_MODE quant=$QUANT_MODE hopper_tier=$HOPPER_TIER sparse=$SPARSE_MODE resolution=$RESOLUTION fps=$FPS samples=$SAMPLES"
 
 exec torchrun --nnodes=1 --nproc_per_node="$GPUS" --rdzv-backend=c10d \
     --rdzv-endpoint="localhost:${MASTER_PORT:-29500}" \
@@ -37,5 +41,6 @@ exec torchrun --nnodes=1 --nproc_per_node="$GPUS" --rdzv-backend=c10d \
     --kernel-backend "$KERNEL_BACKEND" \
     --dram-mode "$DRAM_MODE" \
     --quant "$QUANT_MODE" \
+    --hopper-tier "$HOPPER_TIER" \
     --sparse "$SPARSE_MODE" \
     --resolution "$RESOLUTION" --fps "$FPS" --seed "$SEED" --samples "$SAMPLES" --output "$OUTPUT_DIR"

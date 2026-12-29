@@ -908,6 +908,7 @@ class Wan2_2_VAE:
                 pretrained_path=vae_pth,
                 z_dim=z_dim,
                 dim=c_dim,
+                device=device,
                 dim_mult=dim_mult,
                 temporal_downsample=temporal_downsample,
             )
@@ -931,9 +932,10 @@ class Wan2_2_VAE:
 
 
 def get_vae2_2(model_path, device="cuda", weight_dtype=torch.float32) -> Wan2_2_VAE:
-    vae = Wan2_2_VAE(vae_pth=model_path).to(device).to(weight_dtype)
+    vae = Wan2_2_VAE(vae_pth=model_path, dtype=weight_dtype, device=device)
     vae.vae.requires_grad_(False)
     vae.vae.eval()
     gc.collect()
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return vae

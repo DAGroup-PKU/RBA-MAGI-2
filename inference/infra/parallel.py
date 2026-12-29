@@ -17,6 +17,15 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+_WEIGHT_GROUP: Any = None
+
+
+def _get_weight_group() -> Any:
+    global _WEIGHT_GROUP
+    if _WEIGHT_GROUP is None and dist.is_initialized() and dist.get_world_size() > 1:
+        _WEIGHT_GROUP = dist.new_group(ranks=list(range(dist.get_world_size())))
+    return _WEIGHT_GROUP
+
 
 def init_distributed() -> torch.device:
     """Join the torchrun world (if any) and pick this rank's GPU."""
@@ -75,6 +84,27 @@ def gather_rows(x: torch.Tensor) -> torch.Tensor:
     out = x.new_empty(ws * x.shape[0], *x.shape[1:])
     dist.all_gather_into_tensor(out, x.contiguous())
     return out
+
+
+def gather_rows_into(out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Gather every rank's rows into a preallocated buffer on the dedicated weight communicator."""
+    ws = world_size()
+    if ws == 1:
+        out.copy_(x)
+        return out
+    dist.all_gather_into_tensor(out, x.contiguous(), group=_get_weight_group())
+    return out
+
+
+def all_to_all(x: torch.Tensor) -> torch.Tensor:
+    """Contiguous ``all_to_all_single`` with the first dimension holding one equal chunk per rank."""
+    ws = world_size()
+    send = x.contiguous()
+    if ws == 1:
+        return send
+    recv = torch.empty_like(send)
+    dist.all_to_all_single(recv, send)
+    return recv
 
 
 def seq_to_head(x: torch.Tensor) -> torch.Tensor:

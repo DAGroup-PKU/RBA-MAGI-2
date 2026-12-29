@@ -18,7 +18,7 @@ Select the hardware backend via `--kernel-backend {auto,b300,pro6000,hopper,upst
 | **`pro6000`** *(8-GPU)* | 8× RTX PRO 6000 96 GB (`SM120`) | Native `sm_120a` **NVFP4** / **FP8** Tensor Core kernels, 99 KB-SMEM fused `Attention` + 20-step `Sinkhorn` (`mHC`) + zero-sync grouped `MultiHeadMoE` + async PCIe overlap | `~72 GiB/GPU` (zero offload, 40L 482B) |
 | **`pro6000`** *(1-GPU, `in_memory`)* | 1× RTX PRO 6000 96 GB (`SM120`) | Single-card 482B NVFP4 inference with **zero NVMe I/O** during denoising (all offloaded MoE shards pinned in Host DRAM + async PCIe H2D double-buffering) | `~80 GiB` VRAM, `>= 260 GB` Host RAM |
 | **`pro6000`** *(1-GPU, `nvme_64g`)* | 1× RTX PRO 6000 96 GB (`SM120`) | Single-card 482B NVFP4 inference for **64 GB DRAM** hosts: direct NVMe `safetensors` byte-slice streaming into a 3-slot (`5.06 GiB`) pinned ring + isolated 3-phase Encode / Denoise / Decode | `~80 GiB` VRAM, `<= 28 GB` Host RSS |
-| **`hopper`** | 8× H100 / H200 (`SM90`) | Fused FlashAttention with sinks, zero-sync SM90 grouped-GEMM MoE, register-resident Sinkhorn, peer NVLink Qwen restore (`main` / `fp8` branches) | 8× H200 / H100 |
+| **`hopper`** *(8/4/2/1-GPU)* | 8× / 4× / 2× / 1× H200 / H100 (`SM90`) | Tiered SM90 **FP8** (`fp8_8g`, `fp8_4g`) & Group-64 Zero-Bias **W4A16** (`w4_2g`, `extreme_1g`) with dual-slot async PCIe prefetch, exact 32k token-chunked MoE/MLP, 32k direct-permuted `Pre/PostAdapter`, in-place 32k query-chunked cuDNN-9 SDPA, zero-spike Qwen3.5 streaming, and O(1)-VRAM `TurboVAED` decode (up to **720p@25fps 30s / 680k tokens**, **17.9×** total VRAM reduction vs `8×233 GB`) | `70.9–132.9 GiB/GPU` (`85.1 GiB` 1-GPU 720p 15s; `104.1 GiB` 1-GPU 720p 30s) |
 
 ## Setup & Checkpoints
 
@@ -98,7 +98,50 @@ torchrun --nproc_per_node=1 inference/pipeline/entry.py \
     --prompt-file assets/sample_000.txt --seconds 10 --resolution 720p --fps 25 --output output/
 ```
 
-Batch execution via [`scripts/run_demo.sh`](scripts/run_demo.sh) supports the same switches (`KERNEL_BACKEND`, `DRAM_MODE`, `QUANT_MODE`, `SPARSE_MODE`, `GPUS`).
+### 4. NVIDIA H200 / H100 (`8× → 4× → 2× → 1× GPU`, FP8 / W4A16 & 15s / 30s Long Video)
+
+The `hopper` backend scales full 40-layer 482B MAGI-2 down from 8×H200 to 4×, 2×, and 1×H200 and eliminates OOM on long-horizon sequences up to **720p@25fps 30s (750 frames / 679,987 tokens)**—where unchunked BF16 OOMs on 8×H200 (141 GB) at `137.9 GiB` (official requirement: `8×233 GB = 1,864 GB`):
+
+```bash
+# 8x H200 FP8 (default for 8-GPU Hopper; 70.9–80.9 GiB/GPU, up to 2.54x faster than 8x BF16 on 15s/30s)
+torchrun --nproc_per_node=8 inference/pipeline/entry.py \
+    --kernel-backend hopper --hopper-tier fp8_8g \
+    --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt \
+    --seconds 30 --resolution 720p --fps 25 --output output/
+
+# 4x H200 FP8 (2.94x short vs 8x BF16; 117.6–132.4 GiB/GPU across all 15s & 30s specs)
+torchrun --nproc_per_node=4 inference/pipeline/entry.py \
+    --kernel-backend hopper --hopper-tier fp8_4g \
+    --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt \
+    --seconds 30 --resolution 720p --fps 25 --output output/
+
+# 2x H200 W4A16 (Group-64 Zero-Bias CUTLASS + dual-slot async prefetch; 105.1 GiB/GPU on 720p 30s, 0.087 u8 drift)
+torchrun --nproc_per_node=2 inference/pipeline/entry.py \
+    --kernel-backend hopper --hopper-tier w4_2g \
+    --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt \
+    --seconds 30 --resolution 720p --fps 25 --output output/
+
+# 1x H200 Extreme (zero inter-GPU comm; 85.1 GiB on 720p@25 15s, 104.1 GiB zero-OOM on 720p@25 30s)
+torchrun --nproc_per_node=1 inference/pipeline/entry.py \
+    --kernel-backend hopper --hopper-tier extreme_1g \
+    --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt \
+    --seconds 15 --resolution 720p --fps 25 --output output/
+```
+
+Audited full 40-layer 482B strict 16-step H200 long-video results (`--hopper-tier bf16_native` preserves the original 8-GPU BF16 path):
+
+| Tier | GPUs | 540p@12.5 15s (189f) | 540p@12.5 30s (377f) | 720p@25 15s (378f) | 720p@25 30s (750f / 680k tok) |
+| --- | :---: | --- | --- | --- | --- |
+| `bf16_8g` (Chunked Ref) | 8×H200 | `224.5s` (`123.2G`) | `494.3s` (`123.5G`) | `1224.3s` (`130.2G`) | `3450.9s` (`132.9G`, unchunked OOMs @ `137.9G`) |
+| `fp8_8g` | 8×H200 | `88.5s` (`2.54×`, `70.9G`, `22.27 dB`) | `213.8s` (`2.31×`, `71.2G`, `22.48 dB`) | `729.1s` (`1.68×`, `77.6G`, `22.60 dB`) | `2533.1s` (`1.36×`, `80.9G`, `23.19 dB`) |
+| `fp8_4g` | 4×H200 | `157.4s` (`2.85×/G`, `130.8G`, `23.13 dB`) | `418.6s` (`2.36×/G`, `132.4G`, `23.68 dB`) | `1411.5s` (`1.73×/G`, `120.3G`, `26.36 dB`) | `5047.7s` (`1.37×/G`, `117.6G`, `22.53 dB`) |
+| `w4_2g` | 2×H200 | `310.0s` (`2.90×/G`, `123.6G`, `20.64 dB`) | `924.8s` (`2.14×/G`, `125.9G`, `20.96 dB`) | `2861.7s` (`1.71×/G`, `119.3G`, `21.56 dB`) | `10170.7s` (`1.36×/G`, `105.1G`, `22.05 dB`, `0.087 u8`) |
+| `extreme_1g` | 1×H200 | `595.7s` (`3.01×/G`, `106.0G`, `21.71 dB`) | `1681.3s` (`2.35×/G`, `104.9G`, `17.99 dB`) | `5708.8s` (`1.72×/G`, `85.1G`, `23.76 dB`) | `104.1 GiB` zero-OOM (2-step + 750f VAE `17.8s`, `17.9×` less VRAM) |
+
+* **Key Hopper runtime env knobs**: `MAGI2_MOE_MAX_GLOBAL_TOKENS=32768`, `MAGI2_ATTN_Q_CHUNK=32768`, `MAGI2_STREAMING_TURBO_VAE=1`, `MAGI2_MAX_HBM_MOE_LAYERS` (tune resident vs pinned-host async MoE layers on 4×/2×/1×H200), `MAGI2_FP8_BOUNDARY_MOE_EACH_SIDE` (optional W8A16 boundary layers on `w4_2g`).
+* For CPU verification run `PYTHONPATH=. python tests/hopper_lowgpu.py` with CUDA devices hidden.
+
+Batch execution via [`scripts/run_demo.sh`](scripts/run_demo.sh) supports the same switches (`KERNEL_BACKEND`, `DRAM_MODE`, `QUANT_MODE`, `HOPPER_TIER`, `SPARSE_MODE`, `GPUS`).
 
 ## Key Options
 
@@ -109,7 +152,8 @@ Batch execution via [`scripts/run_demo.sh`](scripts/run_demo.sh) supports the sa
 | `--b300-fa4-rebalance` | `v5` *(default)*, `v4`, `off` | Bit-exact B300 FA4 NVLink load balancing (`v5` = closed-loop + in-place Q; `v4` = open-loop water-fill). |
 | `--sparse` | `auto` *(default)*, `protect`, `late384`, `last2`, `off` | B300 uses Protect by default for supported S8 requests. Use `off` for dense attention. |
 | `--dram-mode` | `auto`, `in_memory`, `nvme_64g` | Single-card PRO 6000 Host DRAM tier (`in_memory` = zero NVMe; `nvme_64g` = 64 GB RAM + NVMe). |
-| `--quant` | `auto` *(default → `nvfp4`)*, `nvfp4`, `fp8`, `bf16` | Weight precision for PRO 6000 (defaults to `nvfp4`, auto-loading / auto-downloading `DAGroup-PKU/RBA-MAGI-2-NVFP4`). |
+| `--quant` | `auto`, `nvfp4`, `fp8`, `w4` / `w4a16`, `bf16` | Weight precision (PRO 6000 defaults to `nvfp4`, auto-loading / auto-downloading `DAGroup-PKU/RBA-MAGI-2-NVFP4`; Hopper uses `fp8` / `w4` / `bf16`). |
+| `--hopper-tier` | `auto` *(default)*, `bf16_8g`, `fp8_8g`, `fp8_4g`, `w4_2g`, `extreme_1g`, `bf16_native` | Hopper (`SM90`) GPU-count & long-video tier (`auto` resolves by GPU count & `--quant`). |
 | `--resolution` / `--fps` / `--seconds` | `720p`/`540p`, `25`/`12.5`, float | Target clip geometry (supports `--image` I2V, `--reference-groups` R2V, `--samples` JSON batch). |
 
 ## Upstream & License

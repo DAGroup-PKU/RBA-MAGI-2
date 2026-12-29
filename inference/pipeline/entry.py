@@ -29,6 +29,7 @@ import torch.distributed as dist
 from inference.backends import (
     DRAM_MODES,
     FA4_REBALANCE_MODES,
+    HOPPER_TIERS,
     KERNEL_BACKENDS,
     QUANT_MODES,
     SPARSE_MODES,
@@ -86,7 +87,13 @@ def parse_args():
         "--quant",
         choices=list(QUANT_MODES),
         default=os.environ.get("MAGI2_QUANT_MODE", "auto"),
-        help="Weight quantization mode for PRO 6000: auto (defaults to nvfp4 via DAGroup-PKU/RBA-MAGI-2-NVFP4), nvfp4, fp8, or bf16.",
+        help="Weight quantization mode: auto, nvfp4, fp8, w4 / w4a16 (Hopper 2x/1x H200), or bf16.",
+    )
+    p.add_argument(
+        "--hopper-tier",
+        choices=list(HOPPER_TIERS),
+        default=os.environ.get("MAGI2_LOWGPU_TIER", "auto"),
+        help="Hopper (H200/H100 SM90) tier: auto (resolves by GPU count & --quant), bf16_8g, fp8_8g, fp8_4g, w4_2g, extreme_1g, or bf16_native.",
     )
     p.add_argument(
         "--sparse",
@@ -129,7 +136,7 @@ def parse_args():
     p.add_argument(
         "--single-gpu",
         action="store_true",
-        help="Force single-GPU PRO 6000 96GB execution pipeline.",
+        help="Force single-GPU execution pipeline (PRO 6000 96GB or Hopper extreme_1g).",
     )
     return p.parse_args()
 
@@ -186,6 +193,7 @@ def main():
         b300_preset=args.b300_preset,
         b300_step_cache=args.b300_step_cache,
         b300_fa4_rebalance=args.b300_fa4_rebalance,
+        hopper_tier=args.hopper_tier,
         nvfp4_model_path=args.nvfp4_model_path,
         nvme_cache_dir=args.nvme_cache_dir,
         resident_moe_layers=args.resident_moe_layers,

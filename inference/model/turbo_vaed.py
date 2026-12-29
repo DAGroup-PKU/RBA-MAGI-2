@@ -24,6 +24,7 @@ from typing import Optional, Tuple, Union
 import json
 import os
 
+import numpy as np
 import torch
 import torch.nn as nn
 from diffusers.configuration_utils import ConfigMixin, register_to_config
@@ -939,6 +940,68 @@ class TurboVAED(ModelMixin, ConfigMixin):
 
     def decode(self, z: torch.Tensor):
         return self._sliding_window_decode(z)
+
+    @torch.no_grad()
+    def decode_to_uint8_cpu(self, z: torch.Tensor, tail: int = 0) -> np.ndarray:
+        """Zero-seam O(1)-VRAM streaming temporal window decode directly to CPU uint8 `[T_frames, H, W, 3]`.
+
+        Identical 1-latent left/right overlap windowing and per-pixel rounding to `_sliding_window_decode` +
+        `Magi2Pipeline._decode_video` (`0.0` pixel difference, zero seam flicker), while avoiding accumulating
+        or `torch.cat`-ing 378..750 full-resolution BF16 frames in Rank-0 GPU HBM.
+        """
+        z_dtype = z.dtype
+        scale = [t.to(z.device) for t in self.scale]
+        z = (z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(1, self.z_dim, 1, 1, 1)).to(z_dtype)
+
+        first_chunk_size = self.first_chunk_size
+        step = self.step_size
+        num_overlap_pixel_frames = 1 * self.temporal_compression_ratio
+        _, _, num_frames, _, _ = z.shape
+
+        num_padding_frames = 0
+        if num_frames < first_chunk_size:
+            num_padding_frames = first_chunk_size - num_frames
+        elif (num_frames - first_chunk_size) % step != 0:
+            num_padding_frames = step - (num_frames - first_chunk_size) % step
+
+        if num_padding_frames > 0:
+            z = torch.cat([z, z[:, :, -1:].repeat(1, 1, num_padding_frames, 1, 1)], dim=2)
+            num_frames = num_frames + num_padding_frames
+
+        def _win_to_u8_cpu(win_gpu: torch.Tensor) -> torch.Tensor:
+            c = win_gpu[0].float().mul_(0.5).add_(0.5).clamp_(0.0, 1.0).mul_(255.0)
+            return c.permute(1, 2, 3, 0).to(torch.uint8).cpu()
+
+        cpu_chunks: list[torch.Tensor] = []
+        if num_frames == first_chunk_size:
+            out = self.decoder(z, is_first_chunk=True)
+            cpu_chunks.append(_win_to_u8_cpu(out))
+            del out
+        else:
+            out = self.decoder(z[:, :, 0 : first_chunk_size + 1, :, :], is_first_chunk=True)
+            out = out[:, :, :-num_overlap_pixel_frames]
+            cpu_chunks.append(_win_to_u8_cpu(out))
+            del out
+
+            for i in range(first_chunk_size, num_frames, step):
+                is_last_chunk = i + step == num_frames
+                left = i - 1
+                right = i + step + 1 if not is_last_chunk else i + step
+                out_ = self.decoder(z[:, :, left:right, :, :], is_first_chunk=False)
+                if is_last_chunk:
+                    out_ = out_[:, :, num_overlap_pixel_frames:]
+                else:
+                    out_ = out_[:, :, num_overlap_pixel_frames:-num_overlap_pixel_frames]
+                cpu_chunks.append(_win_to_u8_cpu(out_))
+                del out_
+
+        full_u8 = torch.cat(cpu_chunks, dim=0)
+        del cpu_chunks
+        if num_padding_frames > 0:
+            full_u8 = full_u8[: -num_padding_frames * self.temporal_compression_ratio]
+        if tail > 0:
+            full_u8 = torch.cat([full_u8, full_u8[-1:].expand(tail, -1, -1, -1)], dim=0)
+        return full_u8.numpy()
 
 
 def get_turbo_vaed(model_dir, device="cuda", weight_dtype=torch.float32) -> TurboVAED:

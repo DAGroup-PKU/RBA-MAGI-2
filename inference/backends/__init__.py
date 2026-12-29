@@ -10,7 +10,9 @@ Hardware & Mode Matrix:
           - `--dram-mode in_memory`: zero-NVMe full in-memory Pinned DRAM mode;
           - `--dram-mode nvme_64g` : 64 GiB Host DRAM + direct NVMe `safetensors` streaming mode.
   - `hopper`  (`SM90`, NVIDIA H100 / H200):
-      Uses the repository's native SM90 BF16 / FP8 / NVFP4 Hopper pipeline.
+      8x / 4x / 2x / 1x H200 quantized & long-video (15s / 30s) engine (`bf16_8g`, `fp8_8g`, `fp8_4g`, `w4_2g`,
+      `extreme_1g`) with exact 32k token-chunked MoE/MLP, 32k direct-permuted Pre/PostAdapter, in-place 32k
+      query-chunked cuDNN-9 SDPA, and O(1)-VRAM streaming TurboVAED (`bf16_native` keeps the legacy 8-GPU BF16 path).
   - `upstream`:
       Unmodified reference PyTorch execution.
 """
@@ -43,7 +45,8 @@ from inference.utils import print_mem_info_rank_0, print_rank_0
 
 KERNEL_BACKENDS = ("auto", "b300", "pro6000", "hopper", "upstream")
 DRAM_MODES = ("auto", "in_memory", "nvme_64g")
-QUANT_MODES = ("auto", "nvfp4", "fp8", "bf16")
+QUANT_MODES = ("auto", "nvfp4", "fp8", "w4", "w4a16", "bf16")
+HOPPER_TIERS = ("auto", "bf16_native", "bf16_8g", "fp8_8g", "fp8_4g", "w4_2g", "extreme_1g")
 SPARSE_MODES = ("auto", "protect", "late384", "last2", "off")
 FA4_REBALANCE_MODES = ("v5", "v4", "off")
 
@@ -110,6 +113,7 @@ class BackendOptions:
     b300_preset: str = "stack9"
     b300_step_cache: str = "agy_hybrid"
     b300_fa4_rebalance: str = "v5"
+    hopper_tier: str = "auto"
     nvfp4_model_path: Optional[str] = None
     nvme_cache_dir: Optional[str] = None
     resident_moe_layers: Optional[int] = None
@@ -392,6 +396,25 @@ def build_pipeline(config: Magi2Config, device: torch.device, opts: BackendOptio
 
     if backend == "b300":
         return B300AcceleratedPipeline(config, device, opts)
+
+    if backend == "hopper":
+        from .hopper import HopperLowGPUPipeline, resolve_hopper_tier
+
+        tier = resolve_hopper_tier(
+            opts.hopper_tier,
+            world_size=ws,
+            quant_mode=opts.quant_mode,
+            single_gpu=opts.single_gpu,
+        )
+        if tier == "bf16_native":
+            return Magi2Pipeline(config, device)
+        return HopperLowGPUPipeline(
+            config,
+            device,
+            tier=tier,
+            quant_mode=opts.quant_mode,
+            single_gpu=opts.single_gpu,
+        )
 
     if backend == "upstream":
         os.environ["MAGI2_FAST_BF16"] = "0"

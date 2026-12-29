@@ -20,13 +20,18 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 
-import imageio_ffmpeg
 import numpy as np
 from PIL import Image, ImageOps
 
-FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+try:
+    import imageio_ffmpeg
+
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 # Videos and every audio track keep their first 30 s.
 MAX_REFERENCE_SECONDS = 30.0
 MAX_REFERENCE_IMAGES, MAX_REFERENCE_VIDEOS, MAX_REFERENCE_AUDIOS = 50, 10, 10
