@@ -113,7 +113,7 @@ def parse_args():
     p.add_argument(
         "--nvfp4-model-path",
         default=os.environ.get("MAGI2_NVFP4_MODEL_PATH") or None,
-        help="Path to pre-quantized DAGroup-PKU/RBA-MAGI-2-NVFP4 directory (auto-detected under ckpt/ when omitted).",
+        help="Path to pre-quantized DAGroup-PKU/RBA-MAGI-2-NVFP4 directory (auto-detected under ckpt/RBA-MAGI-2-NVFP4 or auto-downloaded from Hugging Face on PRO 6000 when omitted).",
     )
     p.add_argument(
         "--nvme-cache-dir",

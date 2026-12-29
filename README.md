@@ -70,26 +70,31 @@ Use `requirements-b300.txt` in addition to the base dependencies (`flash-attn-4=
 
 ### 2. NVIDIA RTX PRO 6000 96 GB (8-GPU Zero-Offload NVFP4 Default)
 
+PRO 6000 defaults to the pre-quantized 482B NVFP4 checkpoint [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4) (`277.81 GiB`, 37 shards + `configs.json`). Download it ahead of time (recommended), or let `--kernel-backend pro6000` auto-download it into `ckpt/RBA-MAGI-2-NVFP4` on first run (`MAGI2_NO_AUTO_DOWNLOAD=1` disables auto-download):
+
 ```bash
-# Defaults to NVFP4 (`DAGroup-PKU/RBA-MAGI-2-NVFP4`, auto-detected under ckpt/ or via --nvfp4-model-path)
+# Pre-download the Hugging Face NVFP4 weights (optional; auto-downloaded on first run if omitted)
+hf download DAGroup-PKU/RBA-MAGI-2-NVFP4 --local-dir ckpt/RBA-MAGI-2-NVFP4
+
+# 8x RTX PRO 6000 (defaults to NVFP4 via ckpt/RBA-MAGI-2-NVFP4)
 torchrun --nproc_per_node=8 inference/pipeline/entry.py \
-    --kernel-backend pro6000 --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
+    --kernel-backend pro6000 \
     --prompt-file assets/sample_000.txt --seconds 10 --resolution 720p --fps 25 --output output/
 ```
 
 ### 3. Single-Card 1× RTX PRO 6000 96 GB (Two Host DRAM Modes)
 
+Uses the same [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4) checkpoint (auto-detected under `ckpt/RBA-MAGI-2-NVFP4` or auto-downloaded from Hugging Face on first run):
+
 ```bash
 # Mode A: Full In-Memory (zero NVMe I/O during denoising, >= 260 GB Host RAM)
 torchrun --nproc_per_node=1 inference/pipeline/entry.py \
     --kernel-backend pro6000 --single-gpu --dram-mode in_memory \
-    --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
     --prompt-file assets/sample_000.txt --seconds 10 --resolution 720p --fps 25 --output output/
 
 # Mode B: 64 GB Host DRAM + Direct NVMe Streaming (<= 28 GB Host RSS)
 torchrun --nproc_per_node=1 inference/pipeline/entry.py \
     --kernel-backend pro6000 --single-gpu --dram-mode nvme_64g \
-    --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
     --prompt-file assets/sample_000.txt --seconds 10 --resolution 720p --fps 25 --output output/
 ```
 
@@ -104,7 +109,7 @@ Batch execution via [`scripts/run_demo.sh`](scripts/run_demo.sh) supports the sa
 | `--b300-fa4-rebalance` | `v5` *(default)*, `v4`, `off` | Bit-exact B300 FA4 NVLink load balancing (`v5` = closed-loop + in-place Q; `v4` = open-loop water-fill). |
 | `--sparse` | `auto` *(default)*, `protect`, `late384`, `last2`, `off` | B300 uses Protect by default for supported S8 requests. Use `off` for dense attention. |
 | `--dram-mode` | `auto`, `in_memory`, `nvme_64g` | Single-card PRO 6000 Host DRAM tier (`in_memory` = zero NVMe; `nvme_64g` = 64 GB RAM + NVMe). |
-| `--quant` | `auto` *(default → `nvfp4`)*, `nvfp4`, `fp8`, `bf16` | Weight precision for PRO 6000 (defaults to `nvfp4`, loading `DAGroup-PKU/RBA-MAGI-2-NVFP4` directly). |
+| `--quant` | `auto` *(default → `nvfp4`)*, `nvfp4`, `fp8`, `bf16` | Weight precision for PRO 6000 (defaults to `nvfp4`, auto-loading / auto-downloading `DAGroup-PKU/RBA-MAGI-2-NVFP4`). |
 | `--resolution` / `--fps` / `--seconds` | `720p`/`540p`, `25`/`12.5`, float | Target clip geometry (supports `--image` I2V, `--reference-groups` R2V, `--samples` JSON batch). |
 
 ## Upstream & License

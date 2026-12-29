@@ -41,7 +41,6 @@ def load_pro6000_8gpu_model(
     install_pro6000_kernels()
     from . import sm120_quant as qmod
 
-    offline_dir = resolve_nvfp4_checkpoint_dir(model_path, nvfp4_model_path)
     resolved_q = (quant_mode or "nvfp4").strip().lower()
     if resolved_q == "auto":
         resolved_q = "nvfp4"
@@ -50,7 +49,12 @@ def load_pro6000_8gpu_model(
         from inference.infra.checkpoint import load_model
         return load_model(arch_config, model_path, device)
 
-    ckpt_src = str(offline_dir) if (resolved_q == "nvfp4" and offline_dir is not None) else model_path
+    offline_dir = (
+        resolve_nvfp4_checkpoint_dir(model_path, nvfp4_model_path, auto_download=True)
+        if resolved_q == "nvfp4"
+        else None
+    )
+    ckpt_src = str(offline_dir) if offline_dir is not None else model_path
     return qmod.load_quantized_magi2(arch_config, ckpt_src, device, quant_mode=resolved_q)
 
 
