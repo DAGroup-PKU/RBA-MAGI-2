@@ -18,7 +18,7 @@ Select the hardware backend via `--kernel-backend {auto,b300,pro6000,hopper,upst
 | **`pro6000`** *(8-GPU)* | 8× RTX PRO 6000 96 GB (`SM120`) | Native `sm_120a` **NVFP4** / **FP8** Tensor Core kernels, 99 KB-SMEM fused `Attention` + 20-step `Sinkhorn` (`mHC`) + zero-sync grouped `MultiHeadMoE` + async PCIe overlap | `~72 GiB/GPU` (zero offload, 40L 482B) |
 | **`pro6000`** *(1-GPU, `in_memory`)* | 1× RTX PRO 6000 96 GB (`SM120`) | Single-card 482B NVFP4 inference with **zero NVMe I/O** during denoising (all offloaded MoE shards pinned in Host DRAM + async PCIe H2D double-buffering) | `~80 GiB` VRAM, `>= 260 GB` Host RAM |
 | **`pro6000`** *(1-GPU, `nvme_64g`)* | 1× RTX PRO 6000 96 GB (`SM120`) | Single-card 482B NVFP4 inference for **64 GB DRAM** hosts: direct NVMe `safetensors` byte-slice streaming into a 3-slot (`5.06 GiB`) pinned ring + isolated 3-phase Encode / Denoise / Decode | `~80 GiB` VRAM, `<= 28 GB` Host RSS |
-| **`hopper`** | 8× H100 / H200 (`SM90`) | Fused FlashAttention with sinks, zero-sync SM90 grouped-GEMM MoE, register-resident Sinkhorn, peer NVLink Qwen restore (`main` / `fp8` / `nvfp4` branches) | 8× H200 / H100 |
+| **`hopper`** | 8× H100 / H200 (`SM90`) | Fused FlashAttention with sinks, zero-sync SM90 grouped-GEMM MoE, register-resident Sinkhorn, peer NVLink Qwen restore (`main` / `fp8` branches) | 8× H200 / H100 |
 
 ## Setup & Checkpoints
 
@@ -68,11 +68,12 @@ Use `requirements-b300.txt` in addition to the base dependencies (`flash-attn-4=
 * **AGY v5 / v4 Bit-Exact FA4 Load Balancing (`--b300-fa4-rebalance {v5,v4,off}`, default `v5`)**: Zero-copy `symm_mem` NVLink water-filling (`TILE_Q=32`, 3-step closed-loop rate calibration + receiver in-place Q projection + split-pointer Triton `_finish_split`), 100% bitwise identical (`max_abs=0.0`) on dense FA4 layers (`120.29s → 117.89s` on 8× B300 250f dense).
 * For CPU checks run `PYTHONPATH=. python tests/b300_shapes.py` and `PYTHONPATH=. python tests/b300_backend.py` with CUDA devices hidden.
 
-### 2. NVIDIA RTX PRO 6000 96 GB (8-GPU Zero-Offload NVFP4 / FP8)
+### 2. NVIDIA RTX PRO 6000 96 GB (8-GPU Zero-Offload NVFP4 Default)
 
 ```bash
+# Defaults to NVFP4 (`DAGroup-PKU/RBA-MAGI-2-NVFP4`, auto-detected under ckpt/ or via --nvfp4-model-path)
 torchrun --nproc_per_node=8 inference/pipeline/entry.py \
-    --kernel-backend pro6000 --quant nvfp4 --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
+    --kernel-backend pro6000 --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
     --prompt-file assets/sample_000.txt --seconds 10 --resolution 720p --fps 25 --output output/
 ```
 
@@ -103,7 +104,7 @@ Batch execution via [`scripts/run_demo.sh`](scripts/run_demo.sh) supports the sa
 | `--b300-fa4-rebalance` | `v5` *(default)*, `v4`, `off` | Bit-exact B300 FA4 NVLink load balancing (`v5` = closed-loop + in-place Q; `v4` = open-loop water-fill). |
 | `--sparse` | `auto` *(default)*, `protect`, `late384`, `last2`, `off` | B300 uses Protect by default for supported S8 requests. Use `off` for dense attention. |
 | `--dram-mode` | `auto`, `in_memory`, `nvme_64g` | Single-card PRO 6000 Host DRAM tier (`in_memory` = zero NVMe; `nvme_64g` = 64 GB RAM + NVMe). |
-| `--quant` | `auto`, `nvfp4`, `fp8`, `bf16` | Weight precision for PRO 6000 (`nvfp4` loads `DAGroup-PKU/RBA-MAGI-2-NVFP4` directly). |
+| `--quant` | `auto` *(default → `nvfp4`)*, `nvfp4`, `fp8`, `bf16` | Weight precision for PRO 6000 (defaults to `nvfp4`, loading `DAGroup-PKU/RBA-MAGI-2-NVFP4` directly). |
 | `--resolution` / `--fps` / `--seconds` | `720p`/`540p`, `25`/`12.5`, float | Target clip geometry (supports `--image` I2V, `--reference-groups` R2V, `--samples` JSON batch). |
 
 ## Upstream & License

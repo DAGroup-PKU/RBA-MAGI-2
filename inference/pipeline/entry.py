@@ -86,7 +86,7 @@ def parse_args():
         "--quant",
         choices=list(QUANT_MODES),
         default=os.environ.get("MAGI2_QUANT_MODE", "auto"),
-        help="Weight quantization mode for PRO 6000: auto, nvfp4 (DAGroup-PKU/RBA-MAGI-2-NVFP4), fp8, or bf16.",
+        help="Weight quantization mode for PRO 6000: auto (defaults to nvfp4 via DAGroup-PKU/RBA-MAGI-2-NVFP4), nvfp4, fp8, or bf16.",
     )
     p.add_argument(
         "--sparse",

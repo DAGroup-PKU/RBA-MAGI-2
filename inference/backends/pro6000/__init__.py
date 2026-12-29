@@ -34,17 +34,17 @@ def load_pro6000_8gpu_model(
     model_path: str,
     device: torch.device,
     *,
-    quant_mode: str = "auto",
+    quant_mode: str = "nvfp4",
     nvfp4_model_path: Optional[str] = None,
 ):
-    """Load 40-layer 482B MAGI-2 across 8x RTX PRO 6000 GPUs in `nvfp4` (`RBA-MAGI-2-NVFP4` or online) or `fp8`."""
+    """Load 40-layer 482B MAGI-2 across 8x RTX PRO 6000 GPUs (defaults to `nvfp4` via `RBA-MAGI-2-NVFP4` or online NVFP4)."""
     install_pro6000_kernels()
     from . import sm120_quant as qmod
 
     offline_dir = resolve_nvfp4_checkpoint_dir(model_path, nvfp4_model_path)
-    resolved_q = quant_mode
+    resolved_q = (quant_mode or "nvfp4").strip().lower()
     if resolved_q == "auto":
-        resolved_q = "nvfp4" if offline_dir is not None else "fp8"
+        resolved_q = "nvfp4"
 
     if resolved_q == "bf16":
         from inference.infra.checkpoint import load_model
