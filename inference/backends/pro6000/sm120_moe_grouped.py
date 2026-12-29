@@ -1181,7 +1181,10 @@ def install_override(m, bf16_mod=None) -> None:
         return
 
     if bf16_mod is None:
-        import sm120_bf16 as bf16_mod  # type: ignore[no-redef]
+        try:
+            from . import sm120_bf16 as bf16_mod
+        except ImportError:
+            import sm120_bf16 as bf16_mod  # type: ignore[no-redef]
 
     if not hasattr(m, "_sm120_mg_true_orig_gl_fwd"):
         m._sm120_mg_true_orig_gl_fwd = m.GroupedLinear.forward

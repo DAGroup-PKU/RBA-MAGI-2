@@ -37,7 +37,10 @@ from functools import reduce
 import torch
 import torch.nn.functional as F
 from einops import rearrange
-from flash_attn import flash_attn_func
+try:
+    from flash_attn import flash_attn_func
+except ImportError:
+    flash_attn_func = None
 from safetensors.torch import load_file
 from torch import nn
 
@@ -245,10 +248,15 @@ class Attention(nn.Module):
         q = apply_rotary_pos_emb(q.to(torch.float32), freqs).to(dtype)
         k = apply_rotary_pos_emb(k.to(torch.float32), freqs).to(dtype)
 
-        # FlashAttention takes fp16 / bf16 inputs.
-        q, k, v = (rearrange(t, "b h n d -> b n h d").to(torch.float16) for t in (q, k, v))
-        out = flash_attn_func(q, k, v).to(dtype=x.dtype)
-        return self.to_out(rearrange(out, "b n h d -> b n (h d)"))
+        # FlashAttention takes fp16 / bf16 inputs; fall back to PyTorch native SDPA when flash_attn is absent.
+        if flash_attn_func is not None:
+            q, k, v = (rearrange(t, "b h n d -> b n h d").to(torch.float16) for t in (q, k, v))
+            out = flash_attn_func(q, k, v).to(dtype=x.dtype)
+            return self.to_out(rearrange(out, "b n h d -> b n (h d)"))
+        out = F.scaled_dot_product_attention(
+            q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
+        ).to(dtype=x.dtype)
+        return self.to_out(rearrange(out, "b h n d -> b n (h d)"))
 
 
 class TransformerBlock(nn.Module):

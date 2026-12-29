@@ -44,7 +44,10 @@ from safetensors import safe_open
 import triton
 import triton.language as tl
 
-import sm120_bf16
+try:
+    from . import sm120_bf16
+except ImportError:
+    import sm120_bf16  # type: ignore[no-redef]
 
 FP8_DTYPE = torch.float8_e4m3fn
 FP8_MAX = 448.0

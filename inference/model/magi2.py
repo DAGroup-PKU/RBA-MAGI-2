@@ -24,7 +24,10 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
-from flash_attn import flash_attn_func
+try:
+    from flash_attn import flash_attn_func
+except ImportError:
+    flash_attn_func = None
 
 try:
     from flash_attn_interface import flash_attn_func as flash_attn_sm90
@@ -135,11 +138,36 @@ def attention_with_sinks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sink
     S, H, D = q.shape
     use_sm90 = flash_attn_sm90 is not None and torch.cuda.get_device_capability(q.device)[0] == 9
     attention = flash_attn_sm90 if use_sm90 else flash_attn_func
-    out, lse, *_ = attention(
-        q[None, :valid], k[None, :valid], v[None, :valid], softmax_scale=D**-0.5, return_attn_probs=True
-    )
-    weight = torch.sigmoid(lse[0].T - sinks.float())
-    out = out[0].float() * weight[..., None]
+    if attention is not None:
+        out, lse, *_ = attention(
+            q[None, :valid], k[None, :valid], v[None, :valid], softmax_scale=D**-0.5, return_attn_probs=True
+        )
+        weight = torch.sigmoid(lse[0].T - sinks.float())
+        out = out[0].float() * weight[..., None]
+    else:
+        # PyTorch native FlashAttention SDPA fallback when `flash_attn` is not installed (e.g. SM120 Blackwell).
+        G = k.shape[1]
+        qh = q[:valid].transpose(0, 1).unsqueeze(0).contiguous()  # [1, H, valid, D]
+        kh = k[:valid].transpose(0, 1).unsqueeze(0)
+        vh = v[:valid].transpose(0, 1).unsqueeze(0)
+        if G != H:
+            rep = H // G
+            kh = kh.repeat_interleave(rep, dim=1)
+            vh = vh.repeat_interleave(rep, dim=1)
+        kh, vh = kh.contiguous(), vh.contiguous()
+        if q.is_cuda and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention"):
+            out_h, lse_h, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
+                qh, kh, vh, dropout_p=0.0, is_causal=False, return_debug_mask=False, scale=D**-0.5
+            )
+            weight = torch.sigmoid(lse_h[0].float().T - sinks.float())  # [valid, H]
+            out = out_h[0].transpose(0, 1).float() * weight[..., None]
+        else:
+            scores = torch.matmul(qh.float(), kh.float().transpose(-2, -1)) * (D**-0.5)
+            lse_h = torch.logsumexp(scores, dim=-1)  # [1, H, valid]
+            probs = torch.softmax(scores, dim=-1)
+            out_h = torch.matmul(probs, vh.float())
+            weight = torch.sigmoid(lse_h[0].T - sinks.float())
+            out = out_h[0].transpose(0, 1) * weight[..., None]
     if S == valid:
         return out.to(q.dtype)
     return torch.nn.functional.pad(out.to(q.dtype), (0, 0, 0, 0, 0, S - valid))
