@@ -1,4 +1,4 @@
-"""Unified Kernel & Runtime Backend Selector for RBA-fast-magi-2 (`--kernel-backend {auto,b300,pro6000,hopper,upstream}`).
+"""Unified Kernel & Runtime Backend Selector for RBA-MAGI-2 (`--kernel-backend {auto,b300,pro6000,hopper,upstream}`).
 
 Hardware & Mode Matrix:
   - `b300`    (`SM100/SM103`, NVIDIA Blackwell B200 / B300):
@@ -373,7 +373,7 @@ def build_pipeline(config: Magi2Config, device: torch.device, opts: BackendOptio
     backend = resolve_kernel_backend(opts.kernel_backend, device)
     ws = parallel.world_size()
     print_rank_0(
-        f"[rba-fast-magi-2] Selected kernel_backend={backend!r} "
+        f"[rba-RBA-MAGI-2] Selected kernel_backend={backend!r} "
         f"(world_size={ws}, dram_mode={opts.dram_mode!r}, quant={opts.quant_mode!r}, sparse={opts.sparse_mode!r})"
     )
 

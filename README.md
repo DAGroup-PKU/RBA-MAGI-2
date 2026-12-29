@@ -1,4 +1,4 @@
-# RBA-fast-magi-2
+# RBA-MAGI-2
 
 <p align="center">
   <a href="https://github.com/AI4AI-for-Anything/ResearchBoost-Agent"><img alt="Powered by ResearchBoost-Agent (RBA)" src="https://img.shields.io/badge/Powered%20by-ResearchBoost--Agent%20(RBA)-2563eb"></a>
