@@ -122,8 +122,27 @@ def _host_mem_available_gib() -> float:
     return avail_gib
 
 
-def resolve_nvfp4_checkpoint_dir(model_path: str, explicit_nvfp4_path: Optional[str] = None) -> Optional[Path]:
-    """Locate a pre-quantized 37-shard `RBA-MAGI-2-NVFP4` checkpoint directory if present."""
+DEFAULT_NVFP4_HF_REPO = "DAGroup-PKU/RBA-MAGI-2-NVFP4"
+
+
+def _is_nvfp4_dir(cand: Path) -> bool:
+    return (cand / "model-00001-of-00037.safetensors").is_file() and (
+        cand / "model.safetensors.index.json"
+    ).is_file()
+
+
+def resolve_nvfp4_checkpoint_dir(
+    model_path: str,
+    explicit_nvfp4_path: Optional[str] = None,
+    *,
+    auto_download: bool = False,
+) -> Optional[Path]:
+    """Locate a pre-quantized 37-shard `DAGroup-PKU/RBA-MAGI-2-NVFP4` checkpoint directory.
+
+    When `auto_download=True` (default on PRO 6000 unless `MAGI2_NO_AUTO_DOWNLOAD=1`) and no local
+    pre-quantized directory exists, rank 0 automatically downloads `DAGroup-PKU/RBA-MAGI-2-NVFP4`
+    from Hugging Face into `--nvfp4-model-path` (or `<ckpt_root>/RBA-MAGI-2-NVFP4`).
+    """
     candidates: list[Path] = []
     if explicit_nvfp4_path:
         candidates.append(Path(explicit_nvfp4_path))
@@ -136,11 +155,55 @@ def resolve_nvfp4_checkpoint_dir(model_path: str, explicit_nvfp4_path: Optional[
         mp.parent / "RBA-MAGI-2-NVFP4",
         mp.parent / "MAGI-2-NVFP4",
         mp.parent / "base_nvfp4",
+        mp.parent / "magi2_40l_nvfp4_sm120_v1",
     ])
     for cand in candidates:
-        if (cand / "model-00001-of-00037.safetensors").is_file() and (cand / "model.safetensors.index.json").is_file():
+        if _is_nvfp4_dir(cand):
             return cand
-    return None
+
+    if not auto_download or os.environ.get("MAGI2_NO_AUTO_DOWNLOAD", "0") == "1":
+        return None
+
+    repo_id = os.environ.get("MAGI2_NVFP4_HF_REPO", DEFAULT_NVFP4_HF_REPO).strip() or DEFAULT_NVFP4_HF_REPO
+    target_dir = (
+        Path(explicit_nvfp4_path)
+        if explicit_nvfp4_path
+        else (Path(env_p) if env_p else mp.parent / "RBA-MAGI-2-NVFP4")
+    )
+
+    from inference.infra import parallel
+
+    dl_err: Optional[str] = None
+    if parallel.is_main():
+        try:
+            from huggingface_hub import snapshot_download
+
+            target_dir.mkdir(parents=True, exist_ok=True)
+            print_rank_0(
+                f"[pro6000] Local NVFP4 checkpoint not found; auto-downloading "
+                f"https://huggingface.co/{repo_id} -> {target_dir} "
+                f"(set MAGI2_NO_AUTO_DOWNLOAD=1 to disable) ..."
+            )
+            snapshot_download(repo_id=repo_id, local_dir=str(target_dir))
+        except Exception as exc:
+            dl_err = f"{type(exc).__name__}: {exc}"
+    if parallel.world_size() > 1 and torch.distributed.is_initialized():
+        parallel.barrier()
+
+    if _is_nvfp4_dir(target_dir):
+        return target_dir
+
+    if (mp / "model.safetensors.index.json").is_file() or any(mp.glob("*.safetensors")):
+        print_rank_0(
+            f"[pro6000] Warning: auto-download of {repo_id} did not complete ({dl_err}); "
+            f"falling back to online NVFP4 quantization from {mp}."
+        )
+        return None
+
+    raise RuntimeError(
+        f"Failed to locate or auto-download {repo_id} into {target_dir} ({dl_err}). "
+        f"Download manually with: hf download {repo_id} --local-dir {target_dir}"
+    )
 
 
 def _install_single_gpu_chunked_ops() -> None:
@@ -282,7 +345,7 @@ class SingleCardNVFP4Engine:
     ) -> tuple[m.Magi2Transformer, list[tuple[nn.Module, int]]]:
         dev = self.device
         ec = self.config.evaluation_config
-        offline_dir = resolve_nvfp4_checkpoint_dir(ec.model_path, nvfp4_model_path)
+        offline_dir = resolve_nvfp4_checkpoint_dir(ec.model_path, nvfp4_model_path, auto_download=True)
 
         print_rank_0(
             f"[pro6000-1gpu] Initializing 40L 482B NVFP4 engine: dram_mode={self.dram_mode}, "
