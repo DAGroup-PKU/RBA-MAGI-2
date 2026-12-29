@@ -90,8 +90,8 @@ def parse_args():
     p.add_argument(
         "--sparse",
         choices=list(SPARSE_MODES),
-        default=os.environ.get("MAGI2_SPARSE_MODE", "off"),
-        help="Optional block-sparse attention tier: off (default), auto, 30, 20, 12, or 8.",
+        default=os.environ.get("MAGI2_SPARSE_MODE", "auto"),
+        help="B300 block-sparse attention overlay: auto/late384 (default, step 15 budget 384), last2 (steps 11 & 15), or off.",
     )
     p.add_argument(
         "--b300-preset",
@@ -100,8 +100,8 @@ def parse_args():
     )
     p.add_argument(
         "--b300-step-cache",
-        default=os.environ.get("MAGI2_B300_CACHE", "dense"),
-        help="B300 request-scoped step reuse schedule: dense (default), one, two, three, or five.",
+        default=os.environ.get("MAGI2_B300_CACHE", "s8"),
+        help="B300 step cache schedule: s8 (default searched Cache-DiT S8 plan), dense/off, or legacy one/two/three/five.",
     )
     p.add_argument(
         "--nvfp4-model-path",

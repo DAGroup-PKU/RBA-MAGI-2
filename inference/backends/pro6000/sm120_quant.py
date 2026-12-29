@@ -1485,7 +1485,9 @@ def _should_quantize_linear(config, name: str, sub: nn.Module, quant_mode: str =
     # Keep MM layer Attention in exact BF16; quantize remaining GroupedLinears to FP8!
     if l_idx in config.mm_layers and ".attention." in name:
         return False
-    return sub.__class__.__name__ == "GroupedLinear" and getattr(sub, "dtype", None) == torch.bfloat16
+    w_param = getattr(sub, "weight", None)
+    sub_dt = getattr(sub, "dtype", None) or (w_param.dtype if isinstance(w_param, torch.Tensor) else None)
+    return sub.__class__.__name__ == "GroupedLinear" and sub_dt == torch.bfloat16
 
 
 def discover_nvfp4_calib_path(ckpt_dir: str) -> Optional[Path]:
