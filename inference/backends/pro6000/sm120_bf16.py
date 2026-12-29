@@ -1250,7 +1250,9 @@ def install(m) -> None:
         hidden = torch.empty((rows, pre.width), dtype=torch.bfloat16, device=x.device)
         if n_vid > 0:
             v_in = pre.video_embedder.in_features
-            hidden[:n_vid] = pre.video_embedder(x_sorted[:n_vid, :v_in].float()).to(torch.bfloat16)
+            for _r0 in range(0, n_vid, 4096):
+                _r1 = min(n_vid, _r0 + 4096)
+                hidden[_r0:_r1] = pre.video_embedder(x_sorted[_r0:_r1, :v_in].float()).to(torch.bfloat16)
         if n_aud > 0:
             a_in = pre.audio_embedder.in_features
             hidden[n_vid : n_vid + n_aud] = pre.audio_embedder(
@@ -1271,8 +1273,11 @@ def install(m) -> None:
         out_sorted = torch.zeros((rows, post.out_dim), dtype=torch.float32, device=x.device)
         if n_vid > 0:
             lin_v = post.final_linear_video
-            y_v = F.linear(fast_rms_norm(hidden[:n_vid], None, [], 1e-6, torch.float32), lin_v.weight.float())
-            out_sorted[:n_vid, : lin_v.out_features] = y_v
+            for _r0 in range(0, n_vid, 4096):
+                _r1 = min(n_vid, _r0 + 4096)
+                out_sorted[_r0:_r1, : lin_v.out_features] = F.linear(
+                    fast_rms_norm(hidden[_r0:_r1], None, [], 1e-6, torch.float32), lin_v.weight.float()
+                )
         if n_aud > 0:
             lin_a = post.final_linear_audio
             y_a = F.linear(

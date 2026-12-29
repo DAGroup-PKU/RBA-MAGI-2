@@ -1,338 +1,105 @@
-# RBA-fast-magi-2 (RBA-Accelerated MAGI-2 Inference)
-
-> **RBA-Accelerated Edition (`AI4AI-for-Anything/RBA-fast-magi-2`)** — This repository is an inference-accelerated derivative of [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) (`bb7cae9`), optimized by **[ResearchBoost-Agent (RBA)](https://github.com/AI4AI-for-Anything)** with hardware-aware Tensor Core kernels, memory-hierarchy scheduling, and collective communication overlap under strict multi-modal numerical fidelity verification.
->
-> **Unified Multi-Architecture Acceleration Backends (`--kernel-backend {auto,b300,pro6000,hopper,upstream}`):**
-> 1. **NVIDIA Blackwell B300 / B200 (`--kernel-backend b300`, `SM100/SM103`)** — Full `rba_magi2` `stack9` dense kernel & Ulysses/EP communication overlap stack, optional `magi_cache` request-scoped video KV step reuse (`dense` / `one` / `two` / `three` / `five`), and `magi_sparse` block-sparse attention overlay.
-> 2. **NVIDIA RTX PRO 6000 Blackwell 96 GB (`--kernel-backend pro6000`, `SM120`)** — Native `sm_120a` NVFP4 (`E2M1` + `E4M3FN` block-16 scale) & FP8 Tensor Core kernels, 99 KB-SMEM-compliant fused `Attention` + 20-step `Sinkhorn` (`mHC`) + zero-sync `MultiHeadMoE` + dual-stream PCIe communication overlap, supporting **both 8-GPU zero-offload inference** and **1-GPU 96 GB single-card 482B inference** in two explicit Host DRAM modes:
->    - **`--dram-mode in_memory` (Full In-Memory / Zero-NVMe Mode)**: `0` disk/NVMe reads during denoising; all offloaded NVFP4 MoE shards pinned 100% in Host DRAM with async PCIe H2D double-buffering (`>= 256 GB` RAM).
->    - **`--dram-mode nvme_64g` (64 GB Host DRAM + Direct NVMe Streaming Mode)**: `<= 28 GB` peak Host RSS for `64 GB` DRAM workstations, streaming [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4) byte slices directly from NVMe into a 3-slot (`5.06 GiB`) Pinned DRAM ring -> double-buffered PCIe DMA -> SM120 compute with isolated 3-stage Text-Encode -> DiT-Denoise -> VAE-Decode execution.
-> 3. **NVIDIA Hopper H100 / H200 (`--kernel-backend hopper`, `SM90`)** — Fused FlashAttention with sinks, zero-sync SM90 grouped-GEMM `MultiHeadMoE`, register-resident 20-step Sinkhorn, batched peer NVLink Qwen restoration, and `fp8` / `nvfp4` branches.
->
-> **Pre-Quantized 482B NVFP4 Weights (`277.81 GiB`, 37 `safetensors` shards + `configs.json`):** [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4)
->
-> Original `LICENSE` (MAGI Model Community License Agreement v1.0), `NOTICE`, and `THIRD_PARTY_LICENSES.md` from SandAI are preserved in full.
-
----
-
-![magi-logo](logo.png)
-
----
+# RBA-fast-magi-2
 
 <p align="center">
-  <a href="https://sand.ai"><img alt="Sand.ai Homepage" src="https://img.shields.io/badge/Sand.ai-Homepage-333333.svg?logo=data:image/svg%2bxml;base64,PHN2ZyB3aWR0aD0iODAwIiBoZWlnaHQ9IjgwMCIgdmlld0JveD0iMCAwIDgwMCA4MDAiIGZpbGw9Im5vbmUiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+CjxwYXRoIGZpbGwtcnVsZT0iZXZlbm9kZCIgY2xpcC1ydWxlPSJldmVub2RkIiBkPSJNMjI3IDIyNS4wODVDMjI3IDIwMi4zMDMgMjI3IDE5MC45MTIgMjMxLjQzNyAxODIuMjExQzIzNS4zMzkgMTc0LjU1NyAyNDEuNTY2IDE2OC4zMzQgMjQ5LjIyNiAxNjQuNDM0QzI1Ny45MzMgMTYwIDI2OS4zMzIgMTYwIDI5Mi4xMjkgMTYwSDUwNy44NzFDNTA5LjI5NSAxNjAgNTEwLjY3NiAxNjAgNTEyLjAxNCAxNjAuMDAxQzUzMi4wODIgMTYwLjAxNyA1NDIuNjExIDE2MC4yNzcgNTUwLjc3NCAxNjQuNDM0QzU1OC40MzQgMTY4LjMzNCA1NjQuNjYxIDE3NC41NTcgNTY4LjU2MyAxODIuMjExQzU3MyAxOTAuOTEyIDU3MyAyMDIuMzAzIDU3MyAyMjUuMDg1VjI1Ni41NThDNTczIDI5MS4zMTkgNTczIDMwOC43IDU2NS4wMzUgMzIzLjI3OUM1NTguNzU2IDMzNC43NzIgNTQzLjU2NSAzNDYuMTEgNTIzLjA3OCAzNTkuNjA1QzUxNC42NzQgMzY1LjE0MSA1MTAuNDcyIDM2Ny45MDkgNTA1LjYzOSAzNjcuOTM2QzUwMC44MDYgMzY3Ljk2NCA0OTYuNTAzIDM2NS4yIDQ4Ny44OTYgMzU5LjY3MUw0ODcuODk2IDM1OS42N0w0NjYuNDY5IDM0NS45MDVDNDU2Ljg3NSAzMzkuNzQyIDQ1Mi4wNzggMzM2LjY2IDQ1Mi4wNzggMzMyLjIxOEM0NTIuMDc4IDMyNy43NzcgNDU2Ljg3NSAzMjQuNjk1IDQ2Ni40NjkgMzE4LjUzMUw1MjYuNzgyIDI3OS43ODVDNTM1LjI5MSAyNzQuMzE5IDU0MC40MzUgMjY0LjkwMyA1NDAuNDM1IDI1NC43OTRDNTQwLjQzNSAyMzguMzg2IDUyNy4xMjUgMjI1LjA4NSA1MTAuNzA1IDIyNS4wODVIMjg5LjI5NUMyNzIuODc1IDIyNS4wODUgMjU5LjU2NSAyMzguMzg2IDI1OS41NjUgMjU0Ljc5NEMyNTkuNTY1IDI2NC45MDMgMjY0LjcwOSAyNzQuMzE5IDI3My4yMTggMjc5Ljc4NUw1MTMuMTggNDMzLjk0MUM1NDIuNDQxIDQ1Mi43MzggNTU3LjA3MSA0NjIuMTM3IDU2NS4wMzUgNDc2LjcxNkM1NzMgNDkxLjI5NCA1NzMgNTA4LjY3NSA1NzMgNTQzLjQzNlY1NzQuOTE1QzU3MyA1OTcuNjk3IDU3MyA2MDkuMDg4IDU2OC41NjMgNjE3Ljc4OUM1NjQuNjYxIDYyNS40NDQgNTU4LjQzNCA2MzEuNjY2IDU1MC43NzQgNjM1LjU2NkM1NDIuMDY3IDY0MCA1MzAuNjY4IDY0MCA1MDcuODcxIDY0MEgyOTIuMTI5QzI2OS4zMzIgNjQwIDI1Ny45MzMgNjQwIDI0OS4yMjYgNjM1LjU2NkMyNDEuNTY2IDYzMS42NjYgMjM1LjMzOSA2MjUuNDQ0IDIzMS40MzcgNjE3Ljc4OUMyMjcgNjA5LjA4OCAyMjcgNTk3LjY5NyAyMjcgNTc0LjkxNVY1NDMuNDM2QzIyNyA1MDguNjc1IDIyNyA0OTEuMjk0IDIzNC45NjUgNDc2LjcxNkMyNDEuMjQ0IDQ2NS4yMjIgMjU2LjQzMyA0NTMuODg2IDI3Ni45MTggNDQwLjM5MkMyODUuMzIyIDQzNC44NTYgMjg5LjUyNSA0MzIuMDg4IDI5NC4zNTcgNDMyLjA2QzI5OS4xOSA0MzIuMDMyIDMwMy40OTQgNDM0Ljc5NyAzMTIuMSA0NDAuMzI2TDMzMy41MjcgNDU0LjA5MUMzNDMuMTIyIDQ2MC4yNTQgMzQ3LjkxOSA0NjMuMzM2IDM0Ny45MTkgNDY3Ljc3OEMzNDcuOTE5IDQ3Mi4yMiAzNDMuMTIyIDQ3NS4zMDEgMzMzLjUyOCA0ODEuNDY1TDMzMy41MjcgNDgxLjQ2NUwyNzMuMjIgNTIwLjIwOEMyNjQuNzA5IDUyNS42NzUgMjU5LjU2NSA1MzUuMDkxIDI1OS41NjUgNTQ1LjIwMkMyNTkuNTY1IDU2MS42MTIgMjcyLjg3NyA1NzQuOTE1IDI4OS4yOTkgNTc0LjkxNUg1MTAuNzAxQzUyNy4xMjMgNTc0LjkxNSA1NDAuNDM1IDU2MS42MTIgNTQwLjQzNSA1NDUuMjAyQzU0MC40MzUgNTM1LjA5MSA1MzUuMjkxIDUyNS42NzUgNTI2Ljc4IDUyMC4yMDhMMjg2LjgyIDM2Ni4wNTNDMjU3LjU2IDM0Ny4yNTYgMjQyLjkyOSAzMzcuODU3IDIzNC45NjUgMzIzLjI3OUMyMjcgMzA4LjcgMjI3IDI5MS4zMTkgMjI3IDI1Ni41NThWMjI1LjA4NVoiIGZpbGw9IiNGRkZGRkYiLz4KPC9zdmc+Cg=="></a>
+  <a href="https://github.com/AI4AI-for-Anything/ResearchBoost-Agent"><img alt="Powered by ResearchBoost-Agent (RBA)" src="https://img.shields.io/badge/Powered%20by-ResearchBoost--Agent%20(RBA)-2563eb"></a>
   <a href="https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4"><img alt="Hugging Face RBA-MAGI-2-NVFP4" src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-RBA--MAGI--2--NVFP4-ff6f00"></a>
-  <a href="https://huggingface.co/sand-ai/MAGI-2"><img alt="Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-MAGI--2-ffc107"></a>
-  <a href="https://x.com/SandAI_HQ"><img alt="Twitter Follow"
-    src="https://img.shields.io/badge/Twitter-Sand.ai-white?logo=x&logoColor=white"/></a>
-  <a href="LICENSE"><img alt="MAGI Model Community License" src="https://img.shields.io/badge/License-MAGI%20Community-blue"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MAGI%20Community-0ea5e9"></a>
 </p>
 
-# MAGI-2
+Accelerated multi-architecture inference engine for the 482B audio-video diffusion transformer **MAGI-2** (upstream: [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2), commit `bb7cae9`), built by **[ResearchBoost-Agent (RBA)](https://github.com/AI4AI-for-Anything/ResearchBoost-Agent)**.
 
-MAGI-2 is an audio-video generation model with 482B parameters, about 27B of them active per token. It generates a
-video together with its sound in one pass: from a text prompt (T2V), from a prompt plus a first-frame image (I2V), or
-from a prompt plus reference images, videos and audio (R2V). The weights are on Hugging Face at
-[sand-ai/MAGI-2](https://huggingface.co/sand-ai/MAGI-2), and its video decoder at
-[sand-ai/MAGI-2-TurboVAED](https://huggingface.co/sand-ai/MAGI-2-TurboVAED).
+## Backends
 
-This repository is the inference code, in plain PyTorch with FlashAttention. The model generates the clip directly at
-the size it is saved at, 540p or 720p, at 25 or 12.5 fps, in 16 denoising steps without classifier-free guidance.
-There is no separate upscaling or frame-interpolation stage.
+Select the hardware backend via `--kernel-backend {auto,b300,pro6000,hopper,upstream}` (`auto` detects by CUDA compute capability):
 
-MAGI-2 is part of our ongoing work in open video generation, and we look forward to sharing more with the community.
+| Backend | Hardware | Key Accelerations | Memory Footprint |
+| --- | --- | --- | --- |
+| **`b300`** | 8× NVIDIA B300 / B200 (`SM100/SM103`) | `rba_magi2` `stack9` BF16 kernels + **searched Sparse + Cache** (`magi_cache.dit.cached` **S8** schedule: skip `{5,6,8,9,10,12,13,14}` middle 36L, `front=2/back=2`, `order=1`, `gain=0.65`, `feedback=0.7` + `magi_sparse` **`late384`** `[15, 384, 1, 1]` / **`last2`** `[11, 384, 1, 1]` on the calibrated `(26, 45, 80)` grid, dense fallback on other grids) | 8× B300 BF16 |
+| **`pro6000`** *(8-GPU)* | 8× RTX PRO 6000 96 GB (`SM120`) | Native `sm_120a` **NVFP4** / **FP8** Tensor Core kernels, 99 KB-SMEM fused `Attention` + 20-step `Sinkhorn` (`mHC`) + zero-sync grouped `MultiHeadMoE` + async PCIe overlap | `~72 GiB/GPU` (zero offload, 40L 482B) |
+| **`pro6000`** *(1-GPU, `in_memory`)* | 1× RTX PRO 6000 96 GB (`SM120`) | Single-card 482B NVFP4 inference with **zero NVMe I/O** during denoising (all offloaded MoE shards pinned in Host DRAM + async PCIe H2D double-buffering) | `~80 GiB` VRAM, `>= 260 GB` Host RAM |
+| **`pro6000`** *(1-GPU, `nvme_64g`)* | 1× RTX PRO 6000 96 GB (`SM120`) | Single-card 482B NVFP4 inference for **64 GB DRAM** hosts: direct NVMe `safetensors` byte-slice streaming into a 3-slot (`5.06 GiB`) pinned ring + isolated 3-phase Encode / Denoise / Decode | `~80 GiB` VRAM, `<= 28 GB` Host RSS |
+| **`hopper`** | 8× H100 / H200 (`SM90`) | Fused FlashAttention with sinks, zero-sync SM90 grouped-GEMM MoE, register-resident Sinkhorn, peer NVLink Qwen restore (`main` / `fp8` / `nvfp4` branches) | 8× H200 / H100 |
 
-## Requirements
-
-- 8 GPUs with about 240 GB of memory each. Every GPU holds about 146 GB of weights in bf16. The peak is about 195 GB,
-  reached on the first GPU while the text encoder runs; only long 720p clips go above it, up to about 233 GB for a
-  30 s clip at 25 fps. GPUs with 80 GB or 141 GB cannot hold the weights.
-- PyTorch 2.9 with CUDA 13.0, flash-attn 2.7.4 or later, cuDNN 9.15 or later (older cuDNN runs the VAEs' bf16 3D
-  convolutions out of memory), and the Python packages in [`requirements.txt`](requirements.txt). The text encoder
-  needs `transformers==5.17.0`.
-
-## Setup
-
-### Docker
-
-The [Dockerfile](Dockerfile) builds the environment on `nvcr.io/nvidia/pytorch:25.10-py3`. The image holds the
-dependencies only; the code and the weights are mounted at run time.
-
-A built image is on Docker Hub as [`sandai/magi-2`](https://hub.docker.com/r/sandai/magi-2), tagged `latest` and with
-the commit it was built from:
-
-```bash
-docker pull sandai/magi-2:latest
-docker run --gpus all --ipc host -it -v $PWD:/workspace -v /path/to/ckpt:/workspace/ckpt sandai/magi-2:latest
-```
-
-To build it yourself:
-
-```bash
-docker build -t magi-2:local .
-docker run --gpus all --ipc host -it -v $PWD:/workspace -v /path/to/ckpt:/workspace/ckpt magi-2:local
-```
-
-Behind a proxy, pass it with `--build-arg http_proxy=... --build-arg https_proxy=...`. The build uses it, and it is not
-recorded in the image history. `--build-arg PIP_INDEX_URL=...` picks a PyPI mirror; that one is kept in the image.
-
-The image records the `BUILD_INFO` build arg in `/etc/magi2-build-info`, for example the commit it was built from:
-
-```bash
-docker build --build-arg BUILD_INFO="$(git rev-parse --short HEAD)" -t magi-2:local .
-```
-
-### From source
-
-Start from an environment with PyTorch and flash-attn, such as the `nvcr.io/nvidia/pytorch:25.10-py3` image, then:
+## Setup & Checkpoints
 
 ```bash
 pip install -r requirements.txt
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+export NCCL_NVLS_ENABLE=0
 ```
 
-The image also sets `PYTORCH_ALLOC_CONF=expandable_segments:True` and turns NCCL's NVLink SHARP off
-(`NCCL_ALGO=^NVLS`, `NCCL_NVLS_ENABLE=0`). NVLink SHARP reserves extra memory on every GPU, and the memory figures above
-are measured without it, so set these three when running outside the image.
-
-## Checkpoints
-
-The MAGI-2 weights are in [sand-ai/MAGI-2](https://huggingface.co/sand-ai/MAGI-2) and its video decoder in
-[sand-ai/MAGI-2-TurboVAED](https://huggingface.co/sand-ai/MAGI-2-TurboVAED). The text encoder and the VAEs come from
-their authors. Download them into `ckpt/` in the repository root:
+Download the pre-quantized 482B NVFP4 weights ([`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4), `277.81 GiB`, 37 shards + `configs.json`) for PRO 6000, or the upstream BF16 weights (`sand-ai/MAGI-2`) for B300/Hopper, alongside the text encoder and VAEs into `ckpt/` (or set `MAGI2_CKPT_ROOT`):
 
 ```bash
-pip install huggingface_hub
+# PRO 6000 pre-quantized 482B NVFP4 weights (recommended for 8x or 1x RTX PRO 6000)
+hf download DAGroup-PKU/RBA-MAGI-2-NVFP4 --local-dir ckpt/RBA-MAGI-2-NVFP4
+
+# Or upstream BF16 weights (for 8x B300 / H200)
 hf download sand-ai/MAGI-2 --local-dir ckpt/base
+
+# Shared auxiliary checkpoints (text encoder + video/audio VAEs)
 hf download sand-ai/MAGI-2-TurboVAED --local-dir ckpt/turbo_vae
 hf download Qwen/Qwen3.5-27B --local-dir ckpt/text_encoder
 hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ckpt/vae
 hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir ckpt/ear_vae
 ```
 
-```
-ckpt/
-├── base/                    # MAGI-2: 41 safetensors shards + index, audio latent statistics
-├── turbo_vae/               # Turbo-VAED video decoder: config.json, model.safetensors
-├── text_encoder/            # Qwen3.5-27B
-├── vae/Wan2.2_VAE.pth       # Wan2.2 VAE
-└── ear_vae/pretrained_weight/ear_vae_44k.pyt   # εar-VAE audio VAE
-```
+## Quick Start
 
-| Directory | Size | Contents |
-| --- | --- | --- |
-| `base` | 965 GB | MAGI-2 transformer, from [sand-ai/MAGI-2](https://huggingface.co/sand-ai/MAGI-2) |
-| `text_encoder` | 56 GB | Text encoder, [Qwen/Qwen3.5-27B](https://huggingface.co/Qwen/Qwen3.5-27B) |
-| `vae` | 2.8 GB | Video VAE, encodes the first frame and the references, from [Wan-AI/Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) |
-| `ear_vae` | 0.6 GB | Audio VAE, [earlab/EAR_VAE](https://huggingface.co/earlab/EAR_VAE) |
-| `turbo_vae` | 0.4 GB | Distilled video decoder, used for decoding by default, from [sand-ai/MAGI-2-TurboVAED](https://huggingface.co/sand-ai/MAGI-2-TurboVAED) |
-
-[`configs/magi2.json`](configs/magi2.json) refers to these as `${MAGI2_CKPT_ROOT}/<name>`, and that variable defaults to
-`<repo>/ckpt`. To keep the weights somewhere else, point it at them rather than editing the config:
+### 1. NVIDIA B300 (8-GPU, Searched `S8` Cache + `late384` Sparse)
 
 ```bash
-export MAGI2_CKPT_ROOT=/data/magi2-weights
-```
-
-### Pre-Quantized NVFP4 Checkpoint (`DAGroup-PKU/RBA-MAGI-2-NVFP4`, 277.81 GiB)
-
-For **8x RTX PRO 6000 (96 GB)** zero-offload NVFP4 inference or **1x RTX PRO 6000 (96 GB)** single-card inference without waiting for online BF16-to-NVFP4 quantization, download [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4) (`37` `safetensors` shards + `configs.json`, `3.24x` smaller than the `965 GB` BF16 checkpoint):
-
-```bash
-hf download DAGroup-PKU/RBA-MAGI-2-NVFP4 --local-dir ckpt/RBA-MAGI-2-NVFP4
-```
-
-## Unified B300 & RTX PRO 6000 Backend Switch
-
-[`inference/pipeline/entry.py`](inference/pipeline/entry.py) and [`scripts/run_demo.sh`](scripts/run_demo.sh) auto-detect the GPU architecture (`--kernel-backend auto`) or accept an explicit `--kernel-backend` switch:
-
-```bash
-# 1. NVIDIA Blackwell B300 (8x SM103 GPUs) — select B300 kernel stack (`stack9`)
+# Default B300 fast mode: stack9 + S8 Cache-DiT + late384 block-sparse attention
 torchrun --nproc_per_node=8 inference/pipeline/entry.py \
-    --kernel-backend b300 --b300-preset stack9 \
+    --kernel-backend b300 --b300-step-cache s8 --sparse late384 \
+    --prompt "a red fox running across fresh snow at sunrise" \
+    --seconds 10 --resolution 720p --fps 25 --output output/
+
+# Disable cache/sparse for exact dense stack9 (or I2V/R2V):
+torchrun --nproc_per_node=8 inference/pipeline/entry.py \
+    --kernel-backend b300 --b300-step-cache dense --sparse off \
     --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt --output output/
+```
 
-#    Optional B300 step-cache reuse (`two` / `three` / `five`) + block-sparse overlay (`--sparse 30`):
-torchrun --nproc_per_node=8 inference/pipeline/entry.py \
-    --kernel-backend b300 --b300-step-cache three --sparse 30 \
-    --prompt "a red fox in snow" --seconds 10 --resolution 720p --fps 25 --output output/
+### 2. NVIDIA RTX PRO 6000 96 GB (8-GPU Zero-Offload NVFP4 / FP8)
 
-# 2. NVIDIA RTX PRO 6000 Blackwell (8x 96GB SM120 GPUs) — zero-offload NVFP4 / FP8
+```bash
 torchrun --nproc_per_node=8 inference/pipeline/entry.py \
     --kernel-backend pro6000 --quant nvfp4 --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
-    --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt --output output/
+    --prompt-file assets/sample_000.txt --seconds 10 --resolution 720p --fps 25 --output output/
+```
 
-# 3A. Single-Card 1x RTX PRO 6000 (96GB) — Full In-Memory Mode (NO NVMe I/O, >= 256 GB Host RAM)
+### 3. Single-Card 1× RTX PRO 6000 96 GB (Two Host DRAM Modes)
+
+```bash
+# Mode A: Full In-Memory (zero NVMe I/O during denoising, >= 260 GB Host RAM)
 torchrun --nproc_per_node=1 inference/pipeline/entry.py \
     --kernel-backend pro6000 --single-gpu --dram-mode in_memory \
     --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
     --prompt-file assets/sample_000.txt --seconds 10 --resolution 720p --fps 25 --output output/
 
-# 3B. Single-Card 1x RTX PRO 6000 (96GB) — 64G Host DRAM + Direct NVMe Streaming Mode (<= 28 GB Host RSS)
+# Mode B: 64 GB Host DRAM + Direct NVMe Streaming (<= 28 GB Host RSS)
 torchrun --nproc_per_node=1 inference/pipeline/entry.py \
     --kernel-backend pro6000 --single-gpu --dram-mode nvme_64g \
     --nvfp4-model-path ckpt/RBA-MAGI-2-NVFP4 \
     --prompt-file assets/sample_000.txt --seconds 10 --resolution 720p --fps 25 --output output/
 ```
 
-| Backend / DRAM Switch | Values | Description |
+Batch execution via [`scripts/run_demo.sh`](scripts/run_demo.sh) supports the same switches (`KERNEL_BACKEND`, `DRAM_MODE`, `QUANT_MODE`, `SPARSE_MODE`, `GPUS`).
+
+## Key Options
+
+| Flag | Values | Description |
 | --- | --- | --- |
-| `--kernel-backend` (`--backend`) | `auto`, `b300`, `pro6000`, `hopper`, `upstream` | Select B300 (`SM100/SM103`), RTX PRO 6000 (`SM120`), Hopper (`SM90`), or reference kernels (`auto` detects by CUDA compute capability). |
-| `--dram-mode` | `auto`, `in_memory`, `nvme_64g` | Single-card PRO 6000 96GB Host DRAM policy: `in_memory` pins all offloaded NVFP4 shards in RAM with zero NVMe I/O; `nvme_64g` caps Host DRAM for 64 GB machines via direct NVMe `safetensors` byte-slice streaming + 3-stage sequential lifecycle. |
-| `--quant` | `auto`, `nvfp4`, `fp8`, `bf16` | Weight precision for PRO 6000 (`nvfp4` loads `DAGroup-PKU/RBA-MAGI-2-NVFP4` directly with zero online quantization). |
-| `--sparse` | `off`, `auto`, `30`, `20`, `12`, `8` | Enable `magi_sparse` block-sparse attention overlay on B300 (`SM100/SM103`). |
+| `--kernel-backend` | `auto`, `b300`, `pro6000`, `hopper`, `upstream` | Hardware kernel backend (`auto` detects SM100/103, SM120, or SM90). |
+| `--b300-step-cache` | `s8` *(default)*, `dense`, `one`..`five` | B300 Cache-DiT step reuse (`s8` = searched S8 plan; `dense` = full 16 steps). |
+| `--sparse` | `auto`/`late384` *(default)*, `last2`, `off` | B300 `magi_sparse` block-sparse attention overlay inside `s8` cache scope. |
+| `--dram-mode` | `auto`, `in_memory`, `nvme_64g` | Single-card PRO 6000 Host DRAM tier (`in_memory` = zero NVMe; `nvme_64g` = 64 GB RAM + NVMe). |
+| `--quant` | `auto`, `nvfp4`, `fp8`, `bf16` | Weight precision for PRO 6000 (`nvfp4` loads `DAGroup-PKU/RBA-MAGI-2-NVFP4` directly). |
+| `--resolution` / `--fps` / `--seconds` | `720p`/`540p`, `25`/`12.5`, float | Target clip geometry (supports `--image` I2V, `--reference-groups` R2V, `--samples` JSON batch). |
 
-## Running inference
+## Upstream & License
 
-[`scripts/run_demo.sh`](scripts/run_demo.sh) launches [`inference/pipeline/entry.py`](inference/pipeline/entry.py)
-under `torchrun` on every visible GPU, with seed 42 and the batch in
-[`assets/demo_samples.json`](assets/demo_samples.json):
-
-```bash
-bash scripts/run_demo.sh
-RESOLUTION=540p FPS=12.5 bash scripts/run_demo.sh   # 540p at 12.5 fps
-SAMPLES=my_samples.json OUTPUT_DIR=output/run7 bash scripts/run_demo.sh
-```
-
-The script takes `SAMPLES`, `OUTPUT_DIR` (default `output/demo`), `SEED`, `RESOLUTION`, `FPS` and `MASTER_PORT` from the
-environment. The demo batch runs the two stills in `assets/` as I2V, the same two prompts again as T2V, and
-`assets/sample_enhanced_t2v.json`, a prompt already in the prompt enhancer's JSON.
-
-For a single clip, call the entry point directly:
-
-```bash
-# Image-to-video
-torchrun --nproc_per_node=8 inference/pipeline/entry.py \
-    --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt --output output/
-
-# Text-to-video, 540p at 12.5 fps, 15 s, vertical
-torchrun --nproc_per_node=8 inference/pipeline/entry.py --prompt "a red fox in snow" \
-    --resolution 540p --fps 12.5 --seconds 15 --aspect-ratio 9:16 --output output/
-
-# Text-to-video with references, called ref_1, ref_2, ... in the prompt
-torchrun --nproc_per_node=8 inference/pipeline/entry.py --prompt "ref_1 walks into the room of ref_2 ..." \
-    --reference-groups '[{"image_path": "person.png"}, {"video_path": "room.mp4", "audio_path": "room.mp4"}]'
-```
-
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `--prompt` / `--prompt-file` | | The prompt, inline or in a file. A `.json` file is read as a caption in the prompt enhancer's JSON. |
-| `--image` | | First-frame image (I2V). |
-| `--reference-groups` | | Reference media (R2V), as JSON or a file of it; see below. |
-| `--resolution` | `720p` | `720p` or `540p`. |
-| `--fps` | `25` | `25` or `12.5`. |
-| `--aspect-ratio` | `16:9` | `16:9`, `9:16`, `4:3`, `3:4`, `1:1` or `21:9`. |
-| `--seconds` | `10` | Clip length. |
-| `--seed` | `42` | Seed of the video and audio noise. |
-| `--samples` | | A JSON list of requests, run with one model load. |
-| `--video-decoder` | `turbo` | `turbo` decodes with Turbo-VAED; `wan` with the Wan2.2 VAE, slower. |
-| `--no-enhance` | | Use the prompt as given; see Prompt enhancement. |
-| `--output` | `output` | Output directory. |
-| `--skip-existing` | | Skip the samples whose mp4 already exists, to resume a batch. |
-
-### Resolution and frame rate
-
-| Aspect ratio | 720p | 540p |
-| --- | --- | --- |
-| 16:9 | 1280x720 | 896x512 |
-| 9:16 | 720x1280 | 512x896 |
-| 4:3 | 1120x832 | 832x624 |
-| 3:4 | 832x1120 | 624x832 |
-| 1:1 | 960x960 | 720x720 |
-| 21:9 | 1472x640 | 1120x480 |
-
-Every side is a multiple of 16, the VAE's spatial stride, and the video is saved at exactly this size. The VAE also
-compresses time by 4, so a clip is 1 + 4k frames long, with k chosen so that the clip lasts at least `--seconds`. At
-25 fps one more frame, a copy of the last, ends the clip: a 10 s clip has 250 frames at 25 fps and 125 at 12.5 fps. A
-12.5 fps clip is saved as a 12.5 fps video, without frame interpolation.
-
-On the same clip length, 540p has about half the video tokens of 720p, and 12.5 fps half those of 25 fps, so either one
-roughly halves the cost of a denoising step, and attention more than that. The memory taken by the weights stays the
-same.
-
-### Samples files
-
-A samples file is a JSON list with one object per video:
-
-```json
-[
-  {"prompt_file": "assets/sample_000.txt", "image": "assets/sample_000.jpeg", "name": "fox_i2v"},
-  {"prompt": "a red fox in snow", "resolution": "540p", "fps": 12.5, "seconds": 20, "seed": 7}
-]
-```
-
-An entry carries its prompt as `prompt` or `prompt_file`, and may set `image`, `reference_groups`, `seconds`,
-`resolution`, `aspect_ratio`, `fps`, `seed` and `name`; whatever it leaves out comes from the command line. Videos are
-written to `<output>/<name>.mp4`, or `sample_000.mp4` and up, numbered by position, without a `name`.
-
-### References
-
-`--reference-groups` (or `reference_groups` in a samples entry) is an ordered list of groups, and the prompt calls them
-`ref_1`, `ref_2`, ... in that order. A group is one of:
-
-- `{"image_path": ...}`: a still image.
-- `{"video_path": ...}`, optionally with `"audio_path"`: a video, with an audio track. Pointing `audio_path` at the
-  video file itself uses the video's own sound.
-- `{"audio_path": ...}`: a standalone audio.
-
-A request takes up to 50 images, 10 videos and 10 standalone audios. Each video and each standalone audio has to run 2
-to 30 s, and the videos together, like the standalone audios together, at most 60 s; a request outside these limits is
-rejected. Videos are read at 12.5 fps and resized to about 896x512 pixels in area, whatever the output resolution;
-images are fitted into the nearest of a set of aspect buckets and padded.
-
-## Prompt enhancement
-
-The captions the model was trained on are long and structured, so a short hand-written prompt underuses it. Without
-references, the pipeline can rewrite the prompt with an LLM first: it asks for a structured JSON caption of the clip,
-with [`t2v.md`](inference/prompt_enhancement/prompts/t2v.md) as the instruction for T2V and
-[`i2v.md`](inference/prompt_enhancement/prompts/i2v.md) for I2V, and renders the result to Markdown for the model.
-
-Any OpenAI-compatible endpoint works:
-
-```bash
-export MAGI2_PE_API_KEY=...                  # enhancement is skipped, with a warning, when this is unset
-export MAGI2_PE_BASE_URL=https://...         # default: Google's OpenAI-compatible Gemini endpoint
-export MAGI2_PE_MODEL=...                    # default: gemini-3.1-pro-preview
-```
-
-`--no-enhance` skips it even with a key set. Requests with references always use the prompt as given. The prompts in
-[`assets/`](assets) are already enhanced, and a `.json` prompt file in the enhancer's format is rendered the same way,
-so both run as they are without a key.
-
-## How it runs
-
-Every GPU holds its share of the transformer and runs every denoising step. The first GPU also holds the text encoder
-and the VAEs: it encodes the prompt and the media, broadcasts the conditions, and after the last step decodes the video
-and the audio and writes the mp4 (H.264 video, AAC audio at 44.1 kHz). The text encoder sits in host memory between
-requests and comes onto the GPU only to encode, so a batch with `--samples` loads every model once.
-
-The model has 40 layers with a hidden size of 6144. Layers 2 to 37 are mixture-of-experts layers with 256 experts per
-head, 8 of them active per token; the first two and the last two layers are dense. Video, audio and text tokens share
-one sequence, placed on a common time axis.
-
-## License
-
-The MAGI-2 weights, this inference code and its documentation are released under the
-[MAGI Model Community License Agreement v1.0](LICENSE). Read it in full before you use them; in short:
-
-- **Non-commercial use is free:** personal learning and creative work, non-profit teaching, academic research and
-  non-profit open-source projects may download, run, modify and share MAGI-2 and what it generates.
-- **Commercial use needs a separate written license,** whatever the scale. That includes any use by a for-profit
-  organization, internal evaluation included, and offering MAGI-2 to others as a hosted service. Write to
-  [opensource@sand.ai](mailto:opensource@sand.ai).
-- **No training of other models:** MAGI-2 and its outputs may not be used to train, fine-tune or distill other models
-  without our written permission. Fine-tunes, LoRAs, quantizations and other derivatives of MAGI-2 itself are allowed
-  for non-commercial purposes.
-- **Redistribution** must keep [LICENSE](LICENSE) and [NOTICE](NOTICE), mark modified files, and name a derivative
-  model as based on MAGI. Recipients must be bound by the same restrictions.
-- **Acceptable use:** every use is subject to the Acceptable Use Policy in Annex 1 of the license.
-
-Files adapted from other open-source projects keep their original licenses, listed in
-[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md); [NOTICE](NOTICE) carries the attribution notices. The text
-encoder, Wan2.2 VAE and εar-VAE weights are under their authors' licenses.
-
-## Acknowledgements
-
-MAGI-2 builds on [Wan2.2](https://github.com/Wan-Video/Wan2.2), [Qwen3.5](https://github.com/QwenLM),
-[Turbo-VAED](https://github.com/hustvl/Turbo-VAED), [εar-VAE](https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE),
-[stable-audio-tools](https://github.com/Stability-AI/stable-audio-tools),
-[diffusers](https://github.com/huggingface/diffusers) and [FlashAttention](https://github.com/Dao-AILab/flash-attention).
+- **Upstream model & reference code**: [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) (`bb7cae9`).
+- **Pre-quantized NVFP4 checkpoint**: [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4).
+- **License**: Original [`LICENSE`](LICENSE) (MAGI Model Community License Agreement v1.0), [`NOTICE`](NOTICE), and [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) are preserved in full.

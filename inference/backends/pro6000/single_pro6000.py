@@ -234,7 +234,7 @@ class SingleCardNVFP4Engine:
 
         avail_host_gib = _host_mem_available_gib()
         if dram_mode == "auto":
-            resolved_dram = "in_memory" if avail_host_gib >= 256.0 else "nvme_64g"
+            resolved_dram = "in_memory" if avail_host_gib >= 260.0 else "nvme_64g"
         elif dram_mode in ("in_memory", "nvme_64g"):
             resolved_dram = dram_mode
         else:
@@ -602,18 +602,19 @@ class SingleCardPro6000Pipeline:
         self.resident = resident
 
         avail_gib = _host_mem_available_gib()
-        resolved = ("in_memory" if avail_gib >= 256.0 else "nvme_64g") if dram_mode == "auto" else dram_mode
+        resolved = ("in_memory" if avail_gib >= 260.0 else "nvme_64g") if dram_mode == "auto" else dram_mode
         self.resolved_dram_mode = resolved
+        # Keep text encoder + 230 GiB pinned MoE co-resident only when >= 310 GiB RAM is available;
+        # on 256-300 GiB machines, `in_memory` still runs zero-NVMe DiT by isolating text encode first!
+        self._keep_warm = bool(self.resolved_dram_mode == "in_memory" and avail_gib >= 310.0)
 
-        # In `in_memory` mode (>= 256 GiB DRAM), keep encoders/DiT warm across requests;
-        # In `nvme_64g` mode (64 GiB DRAM), run strict 3-stage sequential load/unload per batch!
         self._persistent_engine: Optional[SingleCardNVFP4Engine] = None
         self._text_encoder: Optional[JointTextEncoder] = None
         self._vae = None
         self._turbo_vae = None
         self._audio_vae: Optional[AudioVAE] = None
 
-        if self.resolved_dram_mode == "in_memory":
+        if self._keep_warm:
             self._persistent_engine = SingleCardNVFP4Engine(
                 config,
                 device,
@@ -750,13 +751,14 @@ class SingleCardPro6000Pipeline:
         """Execute a batch of `(Request, output_path)` items cleanly in either `in_memory` or `nvme_64g` mode."""
         if not items:
             return
-        if self.resolved_dram_mode == "in_memory":
+        if self._keep_warm:
             for req, out_p in items:
                 self.run(req, out_p)
             return
 
-        # `nvme_64g` Strict 3-Stage Sequential Lifecycle (`<= 28 GiB` Host RSS on 64 GiB DRAM hosts!):
-        print_rank_0(f"[pro6000-1gpu:nvme_64g] Stage 1/3: Encoding {len(items)} request(s) with isolated Qwen3.5-27B...")
+        # Sequential 3-phase lifecycle (always used in `nvme_64g` for <=28 GiB Host RSS, and in `in_memory` when RAM < 310 GiB):
+        mode_tag = self.resolved_dram_mode
+        print_rank_0(f"[pro6000-1gpu:{mode_tag}] Phase 1/3: Encoding {len(items)} request(s) with isolated Qwen3.5-27B...")
         te = JointTextEncoder(self.ec.txt_model_path, self.device, offload=False)
         need_media_vae = any(req.image is not None or bool(req.reference_groups) for req, _ in items)
         vae = get_vae2_2(self.ec.vae_model_path, self.device, weight_dtype=torch.float32) if need_media_vae else None
@@ -769,11 +771,11 @@ class SingleCardPro6000Pipeline:
         gc.collect()
         torch.cuda.empty_cache()
 
-        print_rank_0(f"[pro6000-1gpu:nvme_64g] Stage 2/3: Denoising {len(encoded)} request(s) via NVMe -> Pinned Ring -> SM120...")
+        print_rank_0(f"[pro6000-1gpu:{mode_tag}] Phase 2/3: Denoising {len(encoded)} request(s) (dram_mode={mode_tag})...")
         engine = SingleCardNVFP4Engine(
             self.config,
             self.device,
-            dram_mode="nvme_64g",
+            dram_mode=mode_tag,
             nvfp4_model_path=self.nvfp4_model_path,
             nvme_cache_dir=self.nvme_cache_dir,
             resident=self.resident,
@@ -789,7 +791,7 @@ class SingleCardPro6000Pipeline:
             gc.collect()
             torch.cuda.empty_cache()
 
-        print_rank_0(f"[pro6000-1gpu:nvme_64g] Stage 3/3: Decoding {len(denoised)} video/audio clip(s) to MP4...")
+        print_rank_0(f"[pro6000-1gpu:{mode_tag}] Phase 3/3: Decoding {len(denoised)} video/audio clip(s) to MP4...")
         turbo_vae = get_turbo_vaed(self.ec.turbo_vae_model_path, self.device, torch.bfloat16) if self.ec.video_decoder == "turbo" else None
         wan_vae = None if self.ec.video_decoder == "turbo" else get_vae2_2(self.ec.vae_model_path, self.device, weight_dtype=torch.float32)
         aud_dec = AudioVAE(self.ec.audio_vae_model_path, self.ec.audio_latent_stats_path, self.device)
@@ -800,7 +802,7 @@ class SingleCardPro6000Pipeline:
         torch.cuda.empty_cache()
 
     def generate(self, request: Request) -> tuple[np.ndarray, np.ndarray]:
-        if self.resolved_dram_mode == "in_memory":
+        if self._keep_warm:
             assert self._persistent_engine is not None and self._text_encoder is not None and self._audio_vae is not None
             cond, w, h = self._encode_one_condition(request, self._text_encoder, self._vae, self._audio_vae)
             v_lat, a_lat = self._denoise_one(self._persistent_engine, request, cond, w, h)
@@ -818,7 +820,7 @@ class SingleCardPro6000Pipeline:
         engine = SingleCardNVFP4Engine(
             self.config,
             self.device,
-            dram_mode="nvme_64g",
+            dram_mode=self.resolved_dram_mode,
             nvfp4_model_path=self.nvfp4_model_path,
             nvme_cache_dir=self.nvme_cache_dir,
             resident=self.resident,
@@ -841,7 +843,7 @@ class SingleCardPro6000Pipeline:
         return out
 
     def run(self, request: Request, output_path: str) -> None:
-        if self.resolved_dram_mode == "nvme_64g":
+        if not self._keep_warm:
             self.run_batch([(request, output_path)])
             return
         frames, waveform = self.generate(request)

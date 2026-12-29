@@ -1051,16 +1051,16 @@ def _make_sm120_moe_methods(bf16_mod, orig_moe_route, orig_moe_experts):
 
                 x_s = x[s0:s1]
                 y_s = y[s0:s1]
-                probs_s = probs_c[:, s0:s1, :]
-                ids_s = ids_c[:, s0:s1, :]
+                probs_s = probs_c[:, s0:s1, :].contiguous()
+                ids_s = ids_c[:, s0:s1, :].contiguous()
                 if need_build_hist:
                     assert scratch_bh is not None
-                    bh_s = scratch_bh[:, :nb_s, :]
+                    bh_s = scratch_bh[:, :nb_s, :].contiguous()
                     reset_this = False
                 else:
                     assert block_hist is not None
-                    bh_s = block_hist[:, b0:b1, :]
-                    reset_this = ws_hist_owned
+                    bh_s = block_hist[:, b0:b1, :].contiguous()
+                    reset_this = False
 
                 head_step = max(1, MAX_HIGH_SEQ_M_TOK // max(s_len * K, 1))
                 for h0 in range(0, lH, head_step):
@@ -1082,6 +1082,8 @@ def _make_sm120_moe_methods(bf16_mod, orig_moe_route, orig_moe_experts):
                     )
 
             if not need_build_hist and ws_hist_owned and not is_capturing:
+                assert block_hist is not None
+                block_hist.zero_()
                 _get_moe_workspace(x.device).mark_block_hist_reset_complete()
             return y
 
