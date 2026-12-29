@@ -1,12 +1,19 @@
-# RBA-MAGI-2
+<h1 align="center">RBA-MAGI-2</h1>
 
 <p align="center">
+  <a href="https://ai4ai-for-anything.github.io/blog/magi-2/"><img alt="RBA-MAGI-2 Blog" src="https://img.shields.io/badge/Blog-RBA--MAGI--2-cc391f"></a>
   <a href="https://github.com/AI4AI-for-Anything/ResearchBoost-Agent"><img alt="Powered by ResearchBoost-Agent (RBA)" src="https://img.shields.io/badge/Powered%20by-ResearchBoost--Agent%20(RBA)-2563eb"></a>
   <a href="https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4"><img alt="Hugging Face RBA-MAGI-2-NVFP4" src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-RBA--MAGI--2--NVFP4-ff6f00"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MAGI%20Community-0ea5e9"></a>
 </p>
 
 Accelerated multi-architecture inference engine for the 482B audio-video diffusion transformer **MAGI-2** (upstream: [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2), commit `bb7cae9`), built by **[ResearchBoost-Agent (RBA)](https://github.com/AI4AI-for-Anything/ResearchBoost-Agent)**.
+
+<p align="center">
+  <a href="https://ai4ai-for-anything.github.io/blog/magi-2/">
+    <img src="assets/teaser.png" width="100%" alt="RBA-MAGI-2 inference speedups of up to 9.15× over native MAGI-2 for a 5-second clip on 8 B300 GPUs, alongside seven video samples">
+  </a>
+</p>
 
 ## Backends
 
