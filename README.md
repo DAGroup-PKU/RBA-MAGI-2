@@ -162,7 +162,7 @@ We thank the open-source community for the foundational projects and engineering
 
 - **[SGLang](https://github.com/sgl-project/sglang)** — for pioneering high-performance multimodal/diffusion serving systems, kernel engineering practices, and serving benchmarks.
 - **[Cache-DiT](https://github.com/vipshop/cache-dit)** — for DiT step-caching abstractions and residual caching designs that inspired our step-cache exploration and remain supported via `--b300-step-cache s8_legacy`.
-- **[SandAI MAGI-2](https://github.com/SandAI-org/MAGI-2)**, **SparseEngine**, and **[FlashAttention](https://github.com/Dao-AILab/flash-attention)** — for the upstream model architecture, sparse attention algorithms, and SM90/SM100/SM103 attention kernels.
+- **[SandAI MAGI-2](https://github.com/SandAI-org/MAGI-2)** and **[FlashAttention](https://github.com/Dao-AILab/flash-attention)** — for the upstream model architecture and SM90/SM100/SM103 attention kernels.
 
 ## Upstream & License
 
