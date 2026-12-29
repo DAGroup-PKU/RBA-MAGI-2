@@ -12,6 +12,10 @@ their licenses.
 
 The Apache License 2.0 is in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt). The MIT licenses follow.
 
+## SparseEngine
+
+`magi_sparse/protect/se/` contains a namespaced runtime subset of SparseEngine revision `a33b1107`. No separate redistribution license was supplied with this subset. Confirm permission with its maintainers before distributing it externally.
+
 ## stable-audio-tools
 
 https://github.com/Stability-AI/stable-audio-tools

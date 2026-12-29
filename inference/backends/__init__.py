@@ -44,11 +44,12 @@ from inference.utils import print_mem_info_rank_0, print_rank_0
 KERNEL_BACKENDS = ("auto", "b300", "pro6000", "hopper", "upstream")
 DRAM_MODES = ("auto", "in_memory", "nvme_64g")
 QUANT_MODES = ("auto", "nvfp4", "fp8", "bf16")
-SPARSE_MODES = ("auto", "late384", "last2", "off")
+SPARSE_MODES = ("auto", "protect", "late384", "last2", "off")
 
 # Searched B300 (SM103) fast inference configuration:
 #   - Cache-DiT S8: skip {5,6,8,9,10,12,13,14} middle 36 layers (front=2, back=2, order=1, gain=0.65, feedback=0.7)
-#   - Block-sparse attention overlay: `late384` (step 15, budget 384, alpha 1, trim 1 -> 34 inner layers)
+#   - Default SM103 T2V overlay: stable Protect, 104 calls over five full steps.
+#   - Legacy alternatives: `late384` (step 15, 34 inner layers)
 #     or `last2` (steps 11 & 15, budget 384, alpha 1, trim 1).
 B300_S8_CACHE_KWARGS: dict[str, Any] = {
     "skip": (5, 6, 8, 9, 10, 12, 13, 14),
@@ -59,7 +60,6 @@ B300_S8_CACHE_KWARGS: dict[str, Any] = {
     "feedback": 0.7,
 }
 B300_SPARSE_SPECS: dict[str, tuple[int, int, int, int]] = {
-    "auto": (15, 384, 1, 1),
     "late384": (15, 384, 1, 1),
     "last2": (11, 384, 1, 1),
 }
@@ -112,6 +112,7 @@ class B300AcceleratedPipeline(Magi2Pipeline):
         import rba_magi2
         rba_magi2.install(opts.b300_preset)
         self._b300_opts = opts
+        self._b300_long = None
         print_rank_0(
             f"[b300] Installed rba_magi2 preset={opts.b300_preset!r} "
             f"(step_cache={opts.b300_step_cache!r}, sparse={opts.sparse_mode!r})"
@@ -123,8 +124,18 @@ class B300AcceleratedPipeline(Magi2Pipeline):
         sparse_mode = (self._b300_opts.sparse_mode or "auto").strip().lower()
         use_s8_cache = cache_mode in ("s8", "fast")
         use_legacy_cache = cache_mode in ("one", "two", "three", "five")
-        sparse_spec = B300_SPARSE_SPECS.get(sparse_mode) if sparse_mode not in ("off", "0", "none", "") else None
+        if sparse_mode not in SPARSE_MODES:
+            raise ValueError(f"Unsupported sparse mode {sparse_mode!r}")
+        if sparse_mode == "protect" and not use_s8_cache:
+            raise ValueError("Protect requires --b300-step-cache s8")
 
+        if sparse_mode == "protect" and (request.image is not None or request.reference_groups):
+            raise ValueError("Protect requires T2V without references")
+        if use_s8_cache and self.ec.num_inference_steps != 16:
+            if sparse_mode == "protect":
+                raise ValueError("S8 + Protect requires 16 steps")
+            print_rank_0("[b300] Falling back to dense for a non-16-step request")
+            return super().generate(request)
         if (not use_s8_cache and not use_legacy_cache) or request.image is not None or bool(request.reference_groups):
             if (use_s8_cache or use_legacy_cache) and (request.image is not None or bool(request.reference_groups)):
                 print_rank_0("[b300] Falling back to dense stack9 for I2V/R2V request (S8 cache + sparse overlay is T2V-only).")
@@ -169,18 +180,24 @@ class B300AcceleratedPipeline(Magi2Pipeline):
         )
 
         import magi_cache
-        from magi_cache.dit import Plan, cached
-        import magi_sparse
+        from magi_cache.dit import Plan
 
         video_noise = sample_noise((1, ec.z_dim, *grid), seed=request.seed, stream="base_video", device=dev)[0]
         audio_noise = sample_noise((1, A, 64), seed=request.seed, stream="base_audio", device=dev)[0]
 
         if use_s8_cache:
+            from magi_sparse.protect import resolve_mode, s8_scope
+            resolved = resolve_mode(
+                sparse_mode, seq, request.fps, ec.num_inference_steps,
+                self._b300_opts.b300_preset, parallel.world_size(),
+                torch.cuda.get_device_capability(dev),
+            )
+            if sparse_mode == "auto" and resolved != "protect":
+                print_rank_0(f"[b300] Protect unavailable for this request, using S8 + {resolved}")
+            sparse_spec = B300_SPARSE_SPECS.get(resolved)
             plan = Plan(**B300_S8_CACHE_KWARGS)
             cache_stats: dict[str, Any] = {}
-            with cached(self.model, seq, ec.num_inference_steps, plan, stats=cache_stats), magi_sparse.activate(
-                self.model, seq, sparse_spec
-            ) as sparse_stats:
+            with s8_scope(self, seq, plan, cache_stats, resolved, sparse_spec) as sparse_stats:
                 video, audio = denoise(
                     self.model,
                     seq,
@@ -192,8 +209,10 @@ class B300AcceleratedPipeline(Magi2Pipeline):
                     audio_shift=ec.audio_shift,
                 )
             print_rank_0(
-                f"[b300] S8 cache + sparse ({sparse_mode}={sparse_spec}) done: "
-                f"cache_hits={len(cache_stats.get('cache_dit_hits', []))}, sparse_calls={sparse_stats.get('sparse_calls', 0)}"
+                f"[b300] S8 cache + sparse ({resolved}) done: "
+                f"cache_hits={len(cache_stats.get('cache_dit_hits', []))}, sparse_calls={sparse_stats.get('sparse_calls', 0)} "
+                f"schedule_visits={sparse_stats.get('visits', 0)} video_tokens={seq.V} valid={seq.valid} "
+                f"neon_long_calls={sparse_stats.get('neon_long_calls', 0)}"
             )
         else:
             with magi_cache.forward_for(self.model, seq, ec.num_inference_steps, schedule=cache_mode) as fwd:

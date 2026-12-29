@@ -1,0 +1,3 @@
+# Extra packages for B300 stack9 with S8 and Protect
+cache-dit==1.5.1
+flash-attn-4==4.0.0b20

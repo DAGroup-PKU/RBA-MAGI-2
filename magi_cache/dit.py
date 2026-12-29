@@ -138,19 +138,42 @@ class Middle(torch.nn.Module):
         self.kv, self.video, self.m = kv, video, m
         self.n = kv.active_total
         self.local = self.n // kv.world
-        self.last = kv.world - 1
         self.start = kv.rank * self.local
         self.end = self.start + self.local
-        mods = seq.modality[seq.V:][self.start:self.end]
-        self.ctx = m.ForwardContext(mods, kv.active_valid)
+        # Full and compact sequences are independently padded. Compute
+        # ownership in global coordinates before slicing either sequence.
+        rows = seq.total // kv.world
+        self.rows = rows
+        self.suffix = seq.total - seq.V
+        self.nv = min(rows, max(0, seq.V - kv.rank * rows))
+        self.offset = max(0, kv.rank * rows - seq.V)
+        self.parts = []
+        for rank in range(kv.world):
+            start = max(seq.V, rank * rows)
+            end = min(seq.valid, (rank + 1) * rows)
+            if start < end:
+                self.parts.append((rank, start - rank * rows, start - seq.V, end - start))
+        mods = seq.modality[seq.V:seq.valid]
+        if self.n > len(mods):
+            mods = torch.cat((mods, mods.new_full((self.n - len(mods),), m.TEXT)))
+        self.ctx = m.ForwardContext(mods[self.start:self.end], kv.active_valid)
         self.rope = None
 
     def share(self, x):
-        # The suffix lies entirely on the final rank. Keep collective input
-        # disjoint from x even when x will be used in the residual predictor.
-        value = x[-self.n:].contiguous().clone() if self.kv.rank == self.last else x.new_empty(
-            (self.n, *x.shape[1:]))
-        dist.broadcast(value, src=self.last)
+        # Preserve the original one-broadcast path when the padded suffix
+        # belongs to the last rank and the two padding counts coincide.
+        if self.suffix == self.n and self.suffix <= self.rows:
+            last = self.kv.world - 1
+            value = x[-self.n:].contiguous().clone() if self.kv.rank == last else x.new_empty(
+                (self.n, *x.shape[1:]))
+            dist.broadcast(value, src=last)
+        else:
+            value = x.new_zeros((self.n, *x.shape[1:]))
+            for rank, local, dest, count in self.parts:
+                part = value[dest:dest + count]
+                if self.kv.rank == rank:
+                    part.copy_(x[local:local + count])
+                dist.broadcast(part, src=rank)
         return value[self.start:self.end].clone()
 
     def compute(self, x, rope, ctx):
@@ -159,7 +182,7 @@ class Middle(torch.nn.Module):
         return x
 
     def forward(self, x, rope, ctx):
-        nv = len(x) - (self.n if self.kv.rank == self.last else 0)
+        nv = self.nv
         v = x[:nv]
         hit = self.video.begin(v)
         i = self.video.index
@@ -176,8 +199,14 @@ class Middle(torch.nn.Module):
             active = self.compute(self.share(x), self.rope, self.ctx)
             tail = self.m.parallel.gather_rows(active)
             result = self.video.predict(v)
-            if self.kv.rank == self.last:
-                return torch.cat((result, tail))
+            if nv < self.rows:
+                # Drop compact padding. Restore the original rank's exact
+                # row count, including any different full-sequence padding.
+                count = self.rows - nv
+                part = tail[self.offset:self.offset + count]
+                if len(part) < count:
+                    part = torch.cat((part, tail.new_zeros((count - len(part), *tail.shape[1:]))))
+                return torch.cat((result, part))
             return result
 
 
@@ -191,9 +220,9 @@ def cached(model, seq, steps, plan=None, *, stats=None, check_finite=True):
     original = model.block.layers
     plan.check(steps, len(original))
     world = m.parallel.world_size()
-    if (model.training or torch.is_grad_enabled() or seq.V % world or
-            seq.total-seq.V >= seq.total//world or seq.total-seq.valid >= world):
-        raise ValueError("Expected a padded eval T2V sequence with a single-owner suffix")
+    if (model.training or torch.is_grad_enabled() or seq.total % world or
+            not 0 <= seq.total-seq.valid < world):
+        raise ValueError("Expected a padded eval T2V sequence with equal full-sequence shards")
     end = len(original) - plan.back
     layers = list(original)
     inner = layers[plan.front:end]
