@@ -156,6 +156,14 @@ Batch execution via [`scripts/run_demo.sh`](scripts/run_demo.sh) supports the sa
 | `--hopper-tier` | `auto` *(default)*, `bf16_8g`, `fp8_8g`, `fp8_4g`, `w4_2g`, `extreme_1g`, `bf16_native` | Hopper (`SM90`) GPU-count & long-video tier (`auto` resolves by GPU count & `--quant`). |
 | `--resolution` / `--fps` / `--seconds` | `720p`/`540p`, `25`/`12.5`, float | Target clip geometry (supports `--image` I2V, `--reference-groups` R2V, `--samples` JSON batch). |
 
+## Acknowledgements
+
+We thank the open-source community for the foundational projects and engineering ideas that helped shape this repository:
+
+- **[SGLang](https://github.com/sgl-project/sglang)** — for pioneering high-performance multimodal/diffusion serving systems, kernel engineering practices, and serving benchmarks.
+- **[Cache-DiT](https://github.com/vipshop/cache-dit)** — for DiT step-caching abstractions and residual caching designs that inspired our step-cache exploration and remain supported via `--b300-step-cache s8_legacy`.
+- **[SandAI MAGI-2](https://github.com/SandAI-org/MAGI-2)**, **SparseEngine**, and **[FlashAttention](https://github.com/Dao-AILab/flash-attention)** — for the upstream model architecture, sparse attention algorithms, and SM90/SM100/SM103 attention kernels.
+
 ## Upstream & License
 
 - **Upstream model & reference code**: [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) (`bb7cae9`).
