@@ -25,6 +25,11 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 from flash_attn import flash_attn_func
+
+try:
+    from flash_attn_interface import flash_attn_func as flash_attn_sm90
+except ImportError:
+    flash_attn_sm90 = None
 from torch import nn
 
 from inference.common.magi2_config import ModelConfig, MoEConfig
@@ -128,12 +133,16 @@ def attention_with_sinks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sink
     A sink only rescales a row's output: by softmax mass ``exp(lse) / (exp(lse) + exp(sink))``, i.e.
     ``sigmoid(lse - sink)``, from the log-sum-exp FlashAttention returns."""
     S, H, D = q.shape
-    out, lse, _ = flash_attn_func(
+    use_sm90 = flash_attn_sm90 is not None and torch.cuda.get_device_capability(q.device)[0] == 9
+    attention = flash_attn_sm90 if use_sm90 else flash_attn_func
+    out, lse, *_ = attention(
         q[None, :valid], k[None, :valid], v[None, :valid], softmax_scale=D**-0.5, return_attn_probs=True
     )
     weight = torch.sigmoid(lse[0].T - sinks.float())
     out = out[0].float() * weight[..., None]
-    return torch.cat([out.to(q.dtype), out.new_zeros(S - valid, H, D, dtype=q.dtype)])
+    if S == valid:
+        return out.to(q.dtype)
+    return torch.nn.functional.pad(out.to(q.dtype), (0, 0, 0, 0, 0, S - valid))
 
 
 class Attention(nn.Module):
@@ -231,8 +240,14 @@ class MultiHeadMoE(nn.Module):
         return probs, ids
 
     def _experts(self, x: torch.Tensor, probs: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
-        """Weighted sum of every token's routed experts. One GEMM per expert: the place to plug in a grouped GEMM."""
+        """Weighted sum of every token's routed experts."""
         S, lH, d = x.shape
+        if (S and x.is_cuda and x.dtype == torch.bfloat16 and x.stride(-1) == 1 and hasattr(torch, "_grouped_mm")
+                and torch.cuda.get_device_capability(x.device)[0] == 9
+                and d % 16 == self.d_expert % 16 == 0 and self.num_experts <= 256):
+            from .grouped_experts import grouped_experts
+
+            return grouped_experts(self, x, probs, ids)
         out = torch.zeros(S, lH, d, dtype=torch.float32, device=x.device)
         for h in range(lH):
             if self.head_start + h >= self.num_heads:
@@ -243,14 +258,30 @@ class MultiHeadMoE(nn.Module):
             weights = probs[h].flatten()[order]
             inputs = x[:, h].index_select(0, tokens)
             outputs = torch.empty_like(inputs)
-            start = 0
-            for e, n in enumerate(torch.bincount(flat, minlength=self.num_experts).tolist()):
-                if n:
-                    w_gate, w_up, w_down = self._expert_weights(h * self.num_experts + e)
-                    rows = inputs[start : start + n]
-                    hidden = swiglu7_pair(rows @ w_gate, rows @ w_up).to(x.dtype)
-                    outputs[start : start + n] = hidden @ w_down
-                    start += n
+            sizes = torch.bincount(flat, minlength=self.num_experts).tolist()
+            block = slice(h * self.num_experts, (h + 1) * self.num_experts)
+            gate_weights, up_weights = self.W_gate_up[block].transpose(1, 2).chunk(2, dim=2)
+            down_weights = self.W_down[block].transpose(1, 2)
+            gates = inputs.new_empty((inputs.size(0), self.d_expert))
+            ups = torch.empty_like(gates)
+            for size, rows, gate, up, gate_out, up_out in zip(
+                sizes, inputs.split(sizes), gate_weights.unbind(), up_weights.unbind(),
+                gates.split(sizes), ups.split(sizes),
+            ):
+                if size:
+                    torch.mm(rows, gate, out=gate_out)
+                    torch.mm(rows, up, out=up_out)
+            if gates.is_cuda and gates.dtype == torch.bfloat16 and not torch.is_grad_enabled():
+                from inference.model.expert_activation import activate_inplace
+
+                hidden = activate_inplace(gates, ups)
+            else:
+                hidden = torch.empty_like(gates)
+                for gate_part, up_part, target in zip(gates.split(8192), ups.split(8192), hidden.split(8192)):
+                    target.copy_(swiglu7_pair(gate_part, up_part))
+            for size, rows, down, target in zip(sizes, hidden.split(sizes), down_weights.unbind(), outputs.split(sizes)):
+                if size:
+                    torch.mm(rows, down, out=target)
             out[:, h].index_add_(0, tokens, outputs.float() * weights[:, None])
         return out.to(x.dtype)
 
@@ -316,6 +347,10 @@ class HyperConnection(nn.Module):
         x = rms_norm(s.flatten(1), None, [], 1e-6, torch.float32)
         h = self.proj(x, ctx.sizes) + self.bias
         pre, post, res = h.split([n, n, n * n], dim=-1)
+        if n == 4 and s.is_cuda and s.is_contiguous() and s.size(2) % 512 == 0 and T > 0:
+            from .mhc import pre_mix
+
+            return pre_mix(s, pre, post, res, self.SINKHORN_ITERS, self.EPS)
         m = torch.softmax(res.view(T, n, n), dim=-1) + self.EPS
         for _ in range(self.SINKHORN_ITERS):
             m = m / (m.sum(dim=-2, keepdim=True) + self.EPS)
@@ -325,6 +360,11 @@ class HyperConnection(nn.Module):
 
     @staticmethod
     def post(s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
+        if (s.size(1) == 4 and s.is_cuda and s.size(2) % 512 == 0 and s.size(0) > 0
+                and all(tensor.is_contiguous() for tensor in (s, out, h_post, h_res))):
+            from .mhc import post_mix
+
+            return post_mix(s, out, h_post, h_res)
         spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
         return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
 

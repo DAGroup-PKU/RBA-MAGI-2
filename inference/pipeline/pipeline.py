@@ -27,6 +27,7 @@ from PIL import Image
 from inference.common.magi2_config import Magi2Config
 from inference.infra import parallel
 from inference.infra.checkpoint import load_model
+from inference.infra.peer_weights import PeerWeights
 from inference.model.ear_vae import AudioVAE
 from inference.model.magi2 import Magi2Transformer
 from inference.model.text_encoder import JointTextEncoder
@@ -221,6 +222,9 @@ class Magi2Pipeline:
             if ec.video_decoder == "turbo":
                 self.turbo_vae = get_turbo_vaed(ec.turbo_vae_model_path, device, torch.bfloat16)
             self.audio_vae = AudioVAE(ec.audio_vae_model_path, ec.audio_latent_stats_path, device)
+        self.peer_weights = None
+        if ec.offload_text_encoder and parallel.world_size() > 1 and device.type == "cuda":
+            self.peer_weights = PeerWeights(self.text_encoder.model if parallel.is_main() else None, device)
         parallel.barrier()
         print_mem_info_rank_0("[magi2] models loaded")
 
@@ -304,6 +308,8 @@ class Magi2Pipeline:
             f"[magi2] {width}x{height} at {request.fps:g} fps, {T} video / {A} audio latents, seed {request.seed}"
         )
 
+        if self.peer_weights is not None:
+            self.peer_weights.restore()
         cond = self._encode_conditions(request, width, height) if parallel.is_main() else None
         cond = parallel.broadcast_object(cond)
 
