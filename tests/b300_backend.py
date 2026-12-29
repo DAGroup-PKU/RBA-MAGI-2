@@ -15,8 +15,12 @@ from magi_sparse import protect
 from torch import nn
 
 def residual_test():
+    assert b.B300_AGY_HYBRID_KWARGS["video_coeff"] == 0.80
+    assert b.B300_AGY_HYBRID_KWARGS["max_ratio"] == 2.0
+    assert b.B300_AGY_HYBRID_KWARGS["feedback"] == 0.70
+    assert b.B300_AGY_HYBRID_PRESETS["agy_hybrid_v070"]["video_coeff"] == 0.70
     for n in (0, 32):
-        r = LambdaVideoResidual(HybridPlan(SKIP, front=0, back=0, video_coeff=0.70, max_ratio=1.5, feedback=0.50), 16)
+        r = LambdaVideoResidual(HybridPlan(SKIP), 16)
         for i in range(16):
             x = torch.ones(n, 3, dtype=torch.bfloat16)
             if r.begin(x):
@@ -25,7 +29,7 @@ def residual_test():
                 r.update(x, x + i)
         assert r.hits == list(SKIP)
         r.close()
-    print("LambdaVideoResidual (AGY-Hybrid-ShardedKV) verified")
+    print("LambdaVideoResidual (AGY-Hybrid-ShardedKV default v080) verified")
     try:
         import cache_dit  # noqa: F401
         has_cache_dit = True
@@ -117,7 +121,7 @@ def trajectory(model,seq,**kw):
     return seq.grid,seq.A
 
 @contextmanager
-def no_moe(owner,seq):
+def no_moe(owner, seq, prealloc_buffer=False):
     yield None
 
 def backend_test():
@@ -185,8 +189,126 @@ def binding_test():
     print('Passed six Neon workspace selection and method restoration cases with mock MoE')
 
 
+def dynamic_kernels_test():
+    import os
+    from rba_magi2.kernels.mhc9_exact import PendingMix, _eligible_shape
+    from rba_magi2.kernels.moe_gate_up_fast import ends_to_cu_seqlens, quack_available
+    from rba_magi2.kernels.attnopt import _get_split_qkv_weights, _grouped_linear_split, install_rope_cache
+
+    # Dynamic mHC shape eligibility across 480p/720p/1080p and 4s/10s/30s
+    for rows in (1, 11838, 14400, 28639, 64000, 655360):
+        s = torch.empty((rows, 4, 6144), dtype=torch.bfloat16)
+        assert _eligible_shape(s)
+        pm = PendingMix(s, torch.empty((rows, 4), dtype=torch.bfloat16))
+        assert pm.shape == (rows, 6144) and pm.ndim == 2 and len(pm) == rows and pm.size(0) == rows and pm.size() == (rows, 6144)
+    assert not _eligible_shape(torch.empty((0, 4, 6144), dtype=torch.bfloat16))
+    assert not _eligible_shape(torch.empty((655361, 4, 6144), dtype=torch.bfloat16))
+    assert not _eligible_shape(torch.empty((11838, 4, 3072), dtype=torch.bfloat16))
+
+    # Optional quack fallback & ends->cu_seqlens
+    assert not quack_available(torch.device("cpu"))
+    prev_env = os.environ.get("MAGI2_DISABLE_QUACK")
+    os.environ["MAGI2_DISABLE_QUACK"] = "1"
+    try:
+        assert not quack_available()
+    finally:
+        if prev_env is None:
+            os.environ.pop("MAGI2_DISABLE_QUACK", None)
+        else:
+            os.environ["MAGI2_DISABLE_QUACK"] = prev_env
+    cu = ends_to_cu_seqlens(torch.tensor([3, 7, 10], dtype=torch.int32))
+    assert torch.equal(cu, torch.tensor([0, 3, 7, 10], dtype=torch.int32))
+
+    # Split QKV weight & grouped linear exact parity for num_modality=1 and num_modality=3
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for num_mod, sizes in ((1, [12]), (3, [6, 4, 2])):
+            lin = m.GroupedLinear(6144, 10240, num_mod, dtype=torch.float32)
+            nn.init.normal_(lin.weight, std=0.02)
+            x = torch.randn(sum(sizes), 6144, dtype=torch.float32)
+            ref = lin(x, sizes)
+            w_q, w_kv = _get_split_qkv_weights(lin)
+            q_out = _grouped_linear_split(x, sizes, w_q, 8192)
+            kv_out = _grouped_linear_split(x, sizes, w_kv, 2048)
+            assert torch.allclose(torch.cat([q_out, kv_out], dim=-1), ref, atol=1e-5, rtol=1e-5)
+
+    # Weakref/version-safe FourierRope cache
+    class DummyMod:
+        class FourierRope:
+            def __init__(self):
+                self.bands = torch.ones(16)
+                self.calls = 0
+            def forward(self, coords):
+                self.calls += 1
+                return coords * 2.0
+            def reset_buffers(self):
+                pass
+    install_rope_cache(DummyMod)
+    fr = DummyMod.FourierRope()
+    c = torch.ones(8, 3)
+    with torch.no_grad():
+        y1 = fr.forward(c)
+        y2 = fr.forward(c)
+        assert fr.calls == 1 and y1 is y2
+        c.add_(1.0)
+        y3 = fr.forward(c)
+        assert fr.calls == 2 and y3 is not y1
+        fr.reset_buffers()
+        _ = fr.forward(c)
+        assert fr.calls == 3
+    print("Dynamic mhc9_exact, quack fallback, split-QKV, and FourierRope cache verified")
+
+
+def dense_wrapper_test():
+    # Verify B300AcceleratedPipeline._generate_dense wraps denoise with _neon(..., prealloc_buffer=...)
+    # and use_fa4_rebalancer, and restores inference.pipeline.pipeline.denoise cleanly.
+    import inference.pipeline.pipeline as pipe_mod
+    from inference.pipeline.pipeline import Magi2Pipeline
+    from rba_magi2.kernels import attnopt
+
+    seen = {}
+    orig_denoise = pipe_mod.denoise
+
+    @contextmanager
+    def fake_neon(owner, seq, prealloc_buffer=False):
+        seen["neon"] = (seq, prealloc_buffer)
+        yield None
+
+    def fake_super_generate(self, req):
+        return pipe_mod.denoise(self.model, "FAKE_SEQ")
+
+    engine = object.__new__(b.B300AcceleratedPipeline)
+    engine.device = NS(type="cuda")
+    engine.model = "FAKE_MODEL"
+    engine._b300_opts = b.BackendOptions(b300_step_cache="dense", b300_fa4_rebalance="v5")
+    fake_rebal = object()
+
+    with patch.object(engine, "_make_fa4_rebalancer", return_value=fake_rebal), \
+         patch.object(b.parallel, "world_size", return_value=8), \
+         patch.object(torch.distributed, "is_initialized", return_value=True), \
+         patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)), \
+         patch.object(protect, "_neon", fake_neon), \
+         patch.object(Magi2Pipeline, "generate", fake_super_generate):
+        def check_denoise(model, seq):
+            seen["rebal"] = attnopt.get_fa4_rebalancer()
+            return "OK"
+        pipe_mod.denoise = check_denoise
+        try:
+            out = engine._generate_dense(NS())
+            assert out == "OK"
+            assert seen["neon"] == ("FAKE_SEQ", True)
+            assert seen["rebal"] is fake_rebal
+            assert attnopt.get_fa4_rebalancer() is None
+            assert pipe_mod.denoise is check_denoise
+        finally:
+            pipe_mod.denoise = orig_denoise
+    print("B300 dense wrapper (_neon prealloc_buffer + FA4Rebalancer) verified")
+
+
 if __name__=='__main__':
     residual_test()
     waterfill_test()
+    dynamic_kernels_test()
+    dense_wrapper_test()
     binding_test()
     backend_test()

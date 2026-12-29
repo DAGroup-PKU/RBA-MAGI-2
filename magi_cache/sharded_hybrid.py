@@ -31,9 +31,9 @@ class HybridPlan:
     skip: tuple[int, ...]
     front: int = 0
     back: int = 0
-    video_coeff: float = 0.70
-    max_ratio: float = 1.5
-    feedback: float = 0.50
+    video_coeff: float = 0.80
+    max_ratio: float = 2.0
+    feedback: float = 0.70
     video_shift: float = 7.0
 
     def check(self, steps: int, depth: int) -> None:
@@ -143,10 +143,13 @@ class ShardedPackedKV(VideoKV):
 
         rebal = getattr(self, "_cur_rebalancer", None)
         if rebal is not None:
-            q, kv, g, staged_ex = _qkv(attn, x, rope, ctx, self.world, fa4_rebalancer=rebal, return_staged=True)
+            q, kv, g, staged_ex = _qkv(
+                attn, x, rope, ctx, self.world,
+                fa4_rebalancer=rebal, return_staged=True, reuse_kv_buf=True,
+            )
             self._staged_ex = staged_ex
             return q, kv, g
-        return _qkv(attn, x, rope, ctx, self.world)
+        return _qkv(attn, x, rope, ctx, self.world, reuse_kv_buf=True)
 
     def attend(self, q, kv, g, ctx, sinks):
         rebal = getattr(self, "_cur_rebalancer", None)

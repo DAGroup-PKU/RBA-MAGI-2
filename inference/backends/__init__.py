@@ -51,33 +51,35 @@ SPARSE_MODES = ("auto", "protect", "late384", "last2", "off")
 FA4_REBALANCE_MODES = ("v5", "v4", "off")
 
 # Searched & AGY-optimized B300 (SM103) fast inference configuration:
-#   - Default (`agy_hybrid` / `s8` / `fast`): AGY-Hybrid-ShardedKV (Stage 6 locked champion:
+#   - Default (`agy_hybrid` / `s8` / `fast`): AGY-Hybrid-ShardedKV (Stage 6 5/5 locked champion:
 #       skip {5,6,8,9,10,12,13,14}, front=0, back=0 -> 320 video blocks, 1/8 sharded BF16 Video KV
-#       saving 29.10 GiB/GPU VRAM, zero cache-dit dep via log-SNR LambdaVideoResidual(v=0.70, max_ratio=1.5, fb=0.50))
+#       saving 29.1-30.1 GiB/GPU VRAM, zero cache-dit dep via log-SNR LambdaVideoResidual(v=0.80, max_ratio=2.0, fb=0.70))
 #   - Default SM103 T2V overlay: stable Protect, 104 calls over five full steps.
 #   - Bit-exact FA4 load balancing: AGY v5 (closed-loop 3-step rate feedback + receiver in-place Q projection)
 #     or AGY v4 (open-loop water-filling), strictly bit-exact (max_abs=0.0).
-#   - Legacy cache/sparse options: `s8_legacy` (replicated Cache-DiT front=2/back=2), `late384`, `last2`.
+#   - Legacy / alternate cache & sparse options: `agy_hybrid_v070` (conservative cap), `agy_hybrid_f1b1` (336b),
+#     `s8_legacy` (replicated Cache-DiT front=2/back=2), `late384`, `last2`.
 B300_AGY_HYBRID_KWARGS: dict[str, Any] = {
     "skip": (5, 6, 8, 9, 10, 12, 13, 14),
     "front": 0,
     "back": 0,
-    "video_coeff": 0.70,
-    "max_ratio": 1.5,
-    "feedback": 0.50,
+    "video_coeff": 0.80,
+    "max_ratio": 2.0,
+    "feedback": 0.70,
     "video_shift": 7.0,
 }
 B300_AGY_HYBRID_PRESETS: dict[str, dict[str, Any]] = {
     "agy_hybrid": B300_AGY_HYBRID_KWARGS,
     "s8": B300_AGY_HYBRID_KWARGS,
     "fast": B300_AGY_HYBRID_KWARGS,
-    "agy_hybrid_v080": {
+    "agy_hybrid_v080": B300_AGY_HYBRID_KWARGS,
+    "agy_hybrid_v070": {
         "skip": (5, 6, 8, 9, 10, 12, 13, 14),
         "front": 0,
         "back": 0,
-        "video_coeff": 0.80,
-        "max_ratio": 2.0,
-        "feedback": 0.70,
+        "video_coeff": 0.70,
+        "max_ratio": 1.5,
+        "feedback": 0.50,
         "video_shift": 7.0,
     },
     "agy_hybrid_f1b1": {
@@ -188,11 +190,38 @@ class B300AcceleratedPipeline(Magi2Pipeline):
 
     def _generate_dense(self, request: Request):
         rebal = self._make_fa4_rebalancer(self.device)
-        if rebal is not None:
-            from rba_magi2.kernels.attnopt import use_fa4_rebalancer
-            with use_fa4_rebalancer(rebal):
-                return super().generate(request)
-        return super().generate(request)
+        can_long_neon = (
+            self._b300_opts.b300_preset == "stack9"
+            and parallel.world_size() == 8
+            and torch.distributed.is_initialized()
+            and self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device) == (10, 3)
+        )
+        if not can_long_neon and rebal is None:
+            return super().generate(request)
+
+        # Wrap dense denoise with long-sequence Neon MoE (_neon, with LongBuffer pre-allocated
+        # when FA4 rebalancing is enabled) + bit-exact AGY v4/v5 FA4 load balancing.
+        from contextlib import ExitStack
+        from magi_sparse.protect import _neon
+        from rba_magi2.kernels.attnopt import use_fa4_rebalancer
+        import inference.pipeline.pipeline as pipe_mod
+
+        orig_denoise = pipe_mod.denoise
+
+        def _wrapped_denoise(model, seq, *args, **kwargs):
+            with ExitStack() as stack:
+                if can_long_neon:
+                    stack.enter_context(_neon(self, seq, prealloc_buffer=(rebal is not None)))
+                if rebal is not None:
+                    stack.enter_context(use_fa4_rebalancer(rebal))
+                return orig_denoise(model, seq, *args, **kwargs)
+
+        pipe_mod.denoise = _wrapped_denoise
+        try:
+            return super().generate(request)
+        finally:
+            pipe_mod.denoise = orig_denoise
 
     @torch.no_grad()
     def generate(self, request: Request):
@@ -274,7 +303,9 @@ class B300AcceleratedPipeline(Magi2Pipeline):
             sparse_spec = B300_SPARSE_SPECS.get(resolved)
             if use_hybrid_cache:
                 from magi_cache.sharded_hybrid import HybridPlan
-                plan = HybridPlan(**B300_AGY_HYBRID_PRESETS[cache_mode])
+                preset_kw = dict(B300_AGY_HYBRID_PRESETS[cache_mode])
+                preset_kw["video_shift"] = float(ec.shift)
+                plan = HybridPlan(**preset_kw)
             else:
                 from magi_cache.dit import Plan
                 plan = Plan(**B300_S8_CACHE_KWARGS)

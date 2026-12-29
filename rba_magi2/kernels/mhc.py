@@ -8,7 +8,7 @@ import triton.language as tl
 def _sinkhorn(X, Out, T, EPS: tl.constexpr, ITERS: tl.constexpr,
               B: tl.constexpr):
     # One thread owns an entire 4x4 matrix throughout the iteration.
-    row = tl.program_id(0) * B + tl.arange(0, B)
+    row = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     vals = ()
     for i in tl.static_range(16):
         vals += (tl.load(X + row * 16 + i, mask=row < T, other=0.0),)
@@ -32,8 +32,8 @@ def _sinkhorn(X, Out, T, EPS: tl.constexpr, ITERS: tl.constexpr,
 
 @triton.jit
 def _mix(S, Out, P, R, Result, C: tl.constexpr, POST: tl.constexpr, B: tl.constexpr):
-    t = tl.program_id(0) // (C // B)
-    idx = tl.program_id(0) % (C // B) * B + tl.arange(0, B)
+    t = tl.program_id(0).to(tl.int64) // (C // B)
+    idx = (tl.program_id(0) % (C // B)) * B + tl.arange(0, B)
     xs = ()
     for j in tl.static_range(4):
         xs += (tl.load(S + (t * 4 + j) * C + idx).to(tl.float32),)

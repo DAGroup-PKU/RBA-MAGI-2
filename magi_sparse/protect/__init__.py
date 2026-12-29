@@ -56,15 +56,16 @@ def resolve_mode(mode, seq, fps, steps, preset, world, capability):
 
 
 @contextmanager
-def _neon(owner, seq):
+def _neon(owner, seq, *, prealloc_buffer: bool = False):
     # Keep the normal stack9 path for the short kernels' row range. For
     # larger sequences, reuse a single workspace only if its size matches.
     rows = seq.total // 8
     if rows <= 12288 or rows >= 32768:
         yield None
         return
+    import torch
     from inference.model import magi2 as m
-    from .neon_long import OptIn
+    from .neon_long import LongBuffer, OptIn
     impl = owner._b300_long
     if impl is None or (impl.rows, impl.valid) != (rows, seq.valid):
         if impl is not None:
@@ -74,6 +75,10 @@ def _neon(owner, seq):
         if not impl.ready:
             raise RuntimeError("B300 long Neon validation failed across ranks")
         owner._b300_long = impl
+    if prealloc_buffer and impl.buffer is None:
+        dev = getattr(owner, "device", torch.device(f"cuda:{impl.device}"))
+        if getattr(dev, "type", None) == "cuda":
+            impl.buffer = LongBuffer(torch.empty((1,), device=dev, dtype=torch.bfloat16), impl.rows)
     impl.n = 0
     bound = []
     try:
@@ -117,7 +122,7 @@ def s8_scope(owner, seq, plan, cache_stats, mode, spec, *, fa4_rebalancer=None):
         raise ValueError("Protect requires 40 transformer layers")
     table = budget(seq.V)
     stats = {}
-    with _neon(owner, seq) as impl:
+    with _neon(owner, seq, prealloc_buffer=(fa4_rebalancer is not None)) as impl:
         cache_cm = (
             agy_hybrid_cached(owner.model, seq, 16, plan, stats=cache_stats, fa4_rebalancer=fa4_rebalancer)
             if is_hybrid

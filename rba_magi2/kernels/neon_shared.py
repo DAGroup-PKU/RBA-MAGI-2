@@ -9,6 +9,7 @@ import torch.distributed._symmetric_memory as sym
 import triton
 import triton.language as tl
 from .moe import activation
+from .moe_gate_up_fast import gate_up_swiglu_cute_2cta, quack_available
 from .neon import _bucket_and_gather
 from .neon_tile import make_map, project
 from torch.nn.functional import grouped_mm
@@ -109,13 +110,19 @@ def install(m,cfg):
         xs = ex.buf[0,:8*s].view(8*s,2,512)
         probs,ids = expert._route(xs)
         inputs,ends,inv = bucket(xs,ids,bw,cfg.get("block",1024),cfg.get("ec",8)) if use_alt else _bucket_and_gather(xs,ids,256,8)
-        layout = make_map(ends,inputs.shape[0])
-        hidden = project(inputs,expert.W_gate_up,ends,layout,True,256,bk,gm,8,stages)
-        del inputs
-        if down:
-            out = project(hidden,expert.W_down,ends,layout,False,*down)
+        use_quack = (not down) and quack_available(xs.device)
+        if use_quack:
+            hidden = gate_up_swiglu_cute_2cta(inputs, expert.W_gate_up, ends)
+            del inputs
+            out = grouped_mm(hidden, expert.W_down.mT, offs=ends)
         else:
-            out = grouped_mm(hidden,expert.W_down.mT,offs=ends)
+            layout = make_map(ends,inputs.shape[0])
+            hidden = project(inputs,expert.W_gate_up,ends,layout,True,256,bk,gm,8,stages)
+            del inputs
+            if down:
+                out = project(hidden,expert.W_down,ends,layout,False,*down)
+            else:
+                out = grouped_mm(hidden,expert.W_down.mT,offs=ends)
         del hidden
         probs = probs.contiguous()
         ex.stream.wait_stream(cur)

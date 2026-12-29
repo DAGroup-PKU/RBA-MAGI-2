@@ -5,6 +5,8 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as sym
 from torch.nn.functional import grouped_mm
 from rba_magi2.kernels import neon_shared as core, neon_seg, neon_tile
+from rba_magi2.kernels.moe_gate_up_fast import quack_available
+from rba_magi2.kernels.moe_tma_v2 import bucket_aidx, gate_up_tma_gather
 
 def bounds(valid):
     if not 0 < valid <= (32768 - 1) * 8:
@@ -84,11 +86,15 @@ class OptIn:
         xs=ex.buf[0].view(8*s,2,512)
         if self.probe:self.probe('recv',xs)
         probs,ids=e._route(xs)
-        inputs,ends,inv=neon_seg.bucket(xs,ids,2,1024,8)
-        layout=neon_tile.make_map(ends,inputs.size(0))
-        if self.probe:self.probe('bucket',xs,ids,inputs,ends,inv,layout)
-        hidden=neon_tile.project(inputs,e.W_gate_up,ends,layout,True,256,128,2,8,2)
-        del inputs
+        if self.probe is None and quack_available(xs.device):
+            ends,cu,inv,a_idx=bucket_aidx(ids,1024,8)
+            hidden=gate_up_tma_gather(xs,e.W_gate_up,cu,a_idx,swizzle=8)
+        else:
+            inputs,ends,inv=neon_seg.bucket(xs,ids,2,1024,8)
+            layout=neon_tile.make_map(ends,inputs.size(0))
+            if self.probe:self.probe('bucket',xs,ids,inputs,ends,inv,layout)
+            hidden=neon_tile.project(inputs,e.W_gate_up,ends,layout,True,256,128,2,8,2)
+            del inputs
         out=grouped_mm(hidden,e.W_down.mT,offs=ends)
         del hidden
         probs=probs.contiguous()
@@ -105,4 +111,5 @@ class OptIn:
         merged=ex.buf[1].view(s,8192)
         if self.probe:self.probe('back',merged)
         self.n+=1
-        return layer.merge_linear(merged)+shared
+        out_merged=layer.merge_linear(merged)
+        return (out_merged,shared) if getattr(self.m.HyperConnection.post,'_branch7',False) else out_merged+shared

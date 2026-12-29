@@ -109,7 +109,7 @@ def parse_args():
     p.add_argument(
         "--b300-step-cache",
         default=os.environ.get("MAGI2_B300_CACHE", "agy_hybrid"),
-        help="B300 step cache schedule: agy_hybrid / s8 (default AGY-Hybrid-ShardedKV F0B0), agy_hybrid_v080, agy_hybrid_f1b1, s8_legacy (Cache-DiT F2B2), dense/off, or legacy one..five.",
+        help="B300 step cache schedule: agy_hybrid / s8 (default AGY-Hybrid-ShardedKV F0B0 v=0.80, r=2.0, fb=0.70), agy_hybrid_v070, agy_hybrid_f1b1, s8_legacy (Cache-DiT F2B2), dense/off, or legacy one..five.",
     )
     p.add_argument(
         "--b300-fa4-rebalance",
