@@ -32,6 +32,7 @@ from inference.infra import parallel
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
+CHUNK_TOKENS = 32768
 
 
 # ---------------------------------------------------------------------------
@@ -237,21 +238,26 @@ class MultiHeadMoE(nn.Module):
         for h in range(lH):
             if self.head_start + h >= self.num_heads:
                 continue
-            flat = ids[h].flatten()
-            order = torch.argsort(flat, stable=True)
-            tokens = order // self.top_k
-            weights = probs[h].flatten()[order]
-            inputs = x[:, h].index_select(0, tokens)
-            outputs = torch.empty_like(inputs)
-            start = 0
-            for e, n in enumerate(torch.bincount(flat, minlength=self.num_experts).tolist()):
-                if n:
-                    w_gate, w_up, w_down = self._expert_weights(h * self.num_experts + e)
-                    rows = inputs[start : start + n]
-                    hidden = swiglu7_pair(rows @ w_gate, rows @ w_up).to(x.dtype)
-                    outputs[start : start + n] = hidden @ w_down
-                    start += n
-            out[:, h].index_add_(0, tokens, outputs.float() * weights[:, None])
+            for chunk_start in range(0, S, CHUNK_TOKENS):
+                chunk_end = min(S, chunk_start + CHUNK_TOKENS)
+                flat = ids[h, chunk_start:chunk_end].reshape(-1)
+                order = torch.argsort(flat, stable=True)
+                tokens = order // self.top_k
+                weights = probs[h, chunk_start:chunk_end].reshape(-1)[order]
+                inputs = x[chunk_start:chunk_end, h].index_select(0, tokens)
+                outputs = torch.empty_like(inputs)
+                start = 0
+                counts = torch.bincount(flat, minlength=self.num_experts).tolist()
+                for e, n in enumerate(counts):
+                    if n:
+                        w_gate, w_up, w_down = self._expert_weights(h * self.num_experts + e)
+                        rows = inputs[start : start + n]
+                        hidden = swiglu7_pair(rows @ w_gate, rows @ w_up).to(x.dtype)
+                        outputs[start : start + n] = hidden @ w_down
+                        start += n
+                out[chunk_start:chunk_end, h].index_add_(
+                    0, tokens, outputs.float() * weights[:, None]
+                )
         return out.to(x.dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -323,8 +329,7 @@ class HyperConnection(nn.Module):
         mixed = torch.einsum("tn,tnc->tc", torch.sigmoid(pre).to(s.dtype).float(), s.float())
         return (2 * torch.sigmoid(post)).to(s.dtype), m.to(s.dtype), mixed.to(s.dtype)
 
-    @staticmethod
-    def post(s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
+    def post(self, s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
         spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
         return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
 
@@ -336,6 +341,7 @@ class TransformerLayer(nn.Module):
         super().__init__()
         num_modality = NUM_MODALITY if layer_idx in config.mm_layers else 1
         n, c = config.mhc_config.num_stream, config.hidden_size
+        self.layer_idx = layer_idx
         self.n = n
         self.attention = Attention(config, num_modality)
         if layer_idx in config.moe_config.moe_layers:
@@ -345,12 +351,20 @@ class TransformerLayer(nn.Module):
         self.mhc_attn = HyperConnection(n, c, num_modality)
         self.mhc_mlp = HyperConnection(n, c, num_modality)
 
-    def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext, fp8_bundle: Optional[dict] = None
+    ) -> torch.Tensor:
         s = x.view(x.shape[0], self.n, -1)
         h_post, h_res, inp = self.mhc_attn.pre(s, ctx)
-        s = HyperConnection.post(s, self.attention(inp, rope, ctx), h_post, h_res)
+        if fp8_bundle is None:
+            s = self.mhc_attn.post(s, self.attention(inp, rope, ctx), h_post, h_res)
+        else:
+            s = self.mhc_attn.post(s, self.attention(inp, rope, ctx, fp8_bundle), h_post, h_res)
         h_post, h_res, inp = self.mhc_mlp.pre(s, ctx)
-        s = HyperConnection.post(s, self.mlp(inp, ctx), h_post, h_res)
+        if fp8_bundle is None:
+            s = self.mhc_mlp.post(s, self.mlp(inp, ctx), h_post, h_res)
+        else:
+            s = self.mhc_mlp.post(s, self.mlp(inp, ctx, fp8_bundle), h_post, h_res)
         return s.reshape(x.shape[0], -1)
 
 
@@ -483,8 +497,17 @@ class Magi2Transformer(nn.Module):
 
         ctx = ForwardContext(modality, valid)
         hidden = hidden[ctx.perm]
-        for layer in self.block.layers:
-            hidden = layer(hidden, rope, ctx)
+        if self.block.layers and hasattr(self.block.layers[0], "_fp8_weight_modules"):
+            from inference.model.fp8_sm90 import run_fp8_layers
+
+            hidden = run_fp8_layers(self.block.layers, hidden, rope, ctx)
+        elif any(getattr(layer, "_fp8_state", None) is not None for layer in self.block.layers):
+            from inference.model.fp8_sm90_turbo import run_fp8_layers as run_fp8_layers_turbo
+
+            hidden = run_fp8_layers_turbo(self.block.layers, hidden, rope, ctx)
+        else:
+            for layer in self.block.layers:
+                hidden = layer(hidden, rope, ctx)
         hidden = hidden[ctx.inv_perm]
         return parallel.gather_rows(self.post_adapter(hidden, modality))
 

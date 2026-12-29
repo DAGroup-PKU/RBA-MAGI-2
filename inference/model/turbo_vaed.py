@@ -855,7 +855,7 @@ class TurboVAED(ModelMixin, ConfigMixin):
         )
         self.scale = [self.mean, 1.0 / self.std]
 
-    def _sliding_window_decode(self, z):
+    def prepare_windows(self, z):
         z_dtype = z.dtype
         scale = [t.to(z.device) for t in self.scale]
         z = z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(
@@ -888,22 +888,13 @@ class TurboVAED(ModelMixin, ConfigMixin):
             )
             num_frames = num_frames + num_padding_frames
 
-        # 2. Decode with overlapping windows
-        out_chunks = []
-
+        # 2. Window descriptors: (left, right, is_first_chunk, crop_left, crop_right)
+        windows = []
         if num_frames == first_chunk_size:
-            # if only one chunk, decode directly
-            out = self.decoder(z, is_first_chunk=True)
-            out_chunks.append(out)
-            del out
+            windows.append((0, first_chunk_size, True, 0, 0))
         else:
             # first chunk: attach the right frame
-            out = self.decoder(
-                z[:, :, 0 : first_chunk_size + 1, :, :], is_first_chunk=True
-            )
-            out = out[:, :, :-num_overlap_pixel_frames]
-            out_chunks.append(out)
-            del out
+            windows.append((0, first_chunk_size + 1, True, 0, num_overlap_pixel_frames))
 
             # middle chunk: attach the left and right frames
             # last chunk: attach the left frame
@@ -915,18 +906,26 @@ class TurboVAED(ModelMixin, ConfigMixin):
                 assert left >= 0 and right <= num_frames, (
                     f"left: {left}, right: {right}, num_frames: {num_frames}"
                 )
-
-                out_ = self.decoder(z[:, :, left:right, :, :], is_first_chunk=False)
-
                 if is_last_chunk:
-                    out_ = out_[:, :, num_overlap_pixel_frames:]
+                    windows.append((left, right, False, num_overlap_pixel_frames, 0))
                 else:
-                    out_ = out_[
-                        :, :, num_overlap_pixel_frames:-num_overlap_pixel_frames
-                    ]
+                    windows.append(
+                        (left, right, False, num_overlap_pixel_frames, num_overlap_pixel_frames)
+                    )
+        return z, num_padding_frames, windows
 
-                out_chunks.append(out_)
-                del out_
+    def decode_window(self, z, window):
+        """Decode one of the window descriptors returned by :meth:`prepare_windows`."""
+        left, right, is_first_chunk, crop_left, crop_right = window
+        out = self.decoder(z[:, :, left:right, :, :], is_first_chunk=is_first_chunk)
+        if crop_left or crop_right:
+            stop = -crop_right if crop_right else None
+            out = out[:, :, crop_left:stop]
+        return out
+
+    def _sliding_window_decode(self, z):
+        z, num_padding_frames, windows = self.prepare_windows(z)
+        out_chunks = [self.decode_window(z, window) for window in windows]
 
         out = torch.cat(out_chunks, dim=2)
         del out_chunks

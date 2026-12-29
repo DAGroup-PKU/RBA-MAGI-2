@@ -12,7 +12,7 @@ experts). Dense weights are replicated.
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
@@ -51,6 +51,15 @@ def broadcast_object(obj: Any) -> Any:
     box = [obj]
     dist.broadcast_object_list(box, src=0)
     return box[0]
+
+
+def gather_object(obj: Any, dst: int = 0) -> Optional[list[Any]]:
+    """Gather one picklable object per rank on ``dst``; other ranks return ``None``."""
+    if world_size() == 1:
+        return [obj] if rank() == dst else None
+    gathered = [None] * world_size() if rank() == dst else None
+    dist.gather_object(obj, gathered, dst=dst)
+    return gathered
 
 
 # ---------------------------------------------------------------------------

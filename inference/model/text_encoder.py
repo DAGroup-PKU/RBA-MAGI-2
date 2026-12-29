@@ -21,8 +21,10 @@ import subprocess
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from PIL import Image
 
+from inference.infra import parallel
 from inference.pipeline.references import FFMPEG, MAX_REFERENCE_SECONDS, load_image, media_seconds, video_size
 
 # The conditioning text format, verbatim: changing (or translating) it changes the features.
@@ -41,6 +43,32 @@ TRANSFORMERS_VERSION = "5.17.0"
 MAX_PROMPT_TOKENS = 16384
 FEATURE_LAYER = 61  # hidden_states[-3] of the 64 decoder layers
 FEATURE_DIM = 5120
+
+# Qwen3.5-27B has four full-attention KV heads, so its full-attention projections stay replicated over TP. The dense
+# MLP and the GatedDeltaNet projections are sharded; their outputs are gathered where the model expects full width.
+_QWEN_TP_PLAN = {
+    "language_model.layers.*.mlp.gate_proj": "colwise",
+    "language_model.layers.*.mlp.up_proj": "colwise",
+    "language_model.layers.*.mlp.down_proj": "rowwise",
+    "language_model.layers.*.linear_attn.in_proj_qkv": "colwise_gather_output",
+    "language_model.layers.*.linear_attn.in_proj_z": "colwise_gather_output",
+    "language_model.layers.*.linear_attn.in_proj_b": "colwise_gather_output",
+    "language_model.layers.*.linear_attn.in_proj_a": "colwise_gather_output",
+    "language_model.layers.*.linear_attn.out_proj": "colwise_gather_output",
+}
+
+
+def _patch_dtensor_compat() -> None:
+    """Transformers 5.17 calls ``Shard.local_shard_size_and_offset``, added after PyTorch 2.8."""
+    from torch.distributed.tensor import Shard
+
+    if hasattr(Shard, "local_shard_size_and_offset"):
+        return
+
+    def _local_shard_size_and_offset(size: int, chunks: int, rank: int):
+        return Shard._local_shard_size_on_dim(size, chunks, rank, return_offset=True)
+
+    Shard.local_shard_size_and_offset = staticmethod(_local_shard_size_and_offset)
 
 
 def _size_value(size, name: str) -> int:
@@ -107,23 +135,85 @@ class JointTextEncoder:
                 f"the text encoder needs transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}"
             )
         self.device, self.offload = device, offload
+        self.tp_size = parallel.world_size() if dist.is_initialized() else 1
         self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
-        self.model = Qwen3_5Model.from_pretrained(
-            model_path, dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True
-        )
+        load_kwargs: dict[str, Any] = {
+            "dtype": torch.bfloat16,
+            "attn_implementation": "sdpa",
+            "local_files_only": True,
+        }
+        if self.tp_size > 1:
+            _patch_dtensor_compat()
+            from transformers.distributed import DistributedConfig
+
+            load_kwargs["distributed_config"] = DistributedConfig(tp_size=self.tp_size, tp_plan=dict(_QWEN_TP_PLAN))
+        self.model = Qwen3_5Model.from_pretrained(model_path, **load_kwargs)
         text = self.model.config.text_config
         if text.num_hidden_layers != 64 or text.hidden_size != FEATURE_DIM:
             raise ValueError("the text encoder must be Qwen3.5-27B: 64 decoder layers of width 5120")
         self.model = self.model.eval().requires_grad_(False)
+        if self.tp_size > 1:
+            if offload:
+                self.model.to("cpu")
+                self._pin_host_state()
+                torch.cuda.empty_cache()
+            else:
+                self.model.to(device)
+            return
         # Moving to the device keeps these host tensors, so offloading only has to point the module back at them.
         self._host = {name: t.data for name, t in self._tensors()}
         if not offload:
             self.model.to(device)
 
+    def _pin_host_state(self) -> None:
+        from torch.distributed.tensor import DTensor
+
+        def pin(value: torch.Tensor) -> torch.Tensor:
+            if isinstance(value, DTensor):
+                local = value.to_local().detach()
+                pinned = local.pin_memory() if local.device.type == "cpu" else local.cpu().pin_memory()
+                return DTensor(pinned, value._spec, requires_grad=False)
+            return value.detach().pin_memory() if value.device.type == "cpu" else value.detach().cpu().pin_memory()
+
+        state = {name: pin(value) for name, value in self.model.state_dict().items()}
+        self.model.load_state_dict(state, assign=True)
+        self._cpu_state = state
+        self._host_buffers = [(name, buffer) for name, buffer in self.model.named_buffers() if name not in state]
+
+    def _to_device_copy(self, value: torch.Tensor) -> torch.Tensor:
+        from torch.distributed.tensor import DTensor
+
+        if isinstance(value, DTensor):
+            local = torch.empty_like(value.to_local(), device=self.device)
+            local.copy_(value.to_local(), non_blocking=True)
+            return DTensor(local, value._spec, requires_grad=False)
+        out = torch.empty_like(value, device=self.device)
+        out.copy_(value, non_blocking=True)
+        return out
+
+    def _set_buffers(self, device: torch.device | str) -> None:
+        for name, value in self._host_buffers:
+            module_name, _, buffer_name = name.rpartition(".")
+            self.model.get_submodule(module_name)._buffers[buffer_name] = value.to(device)
+
+    def _to_device_fast(self) -> None:
+        state = {name: self._to_device_copy(value) for name, value in self._cpu_state.items()}
+        self.model.load_state_dict(state, assign=True)
+        self._set_buffers(self.device)
+
+    def _to_host_fast(self) -> None:
+        self.model.load_state_dict(self._cpu_state, assign=True)
+        self._set_buffers("cpu")
+        torch.cuda.empty_cache()
+
     def _tensors(self):
         return [*self.model.named_parameters(), *self.model.named_buffers()]
 
     def _to_host(self) -> None:
+        if self.tp_size > 1:
+            self.model.to("cpu")
+            torch.cuda.empty_cache()
+            return
         for name, t in self._tensors():
             t.data = self._host[name]
         torch.cuda.empty_cache()
@@ -231,7 +321,10 @@ class JointTextEncoder:
             if isinstance(v, torch.Tensor)
         }
         if self.offload:
-            self.model.to(self.device)
+            if self.tp_size > 1:
+                self._to_device_fast()
+            else:
+                self.model.to(self.device)
         try:
             embeds, positions = self._embed(inputs)
             result = self.model(
@@ -244,7 +337,10 @@ class JointTextEncoder:
             feature = result.hidden_states[-3][0, prompt_start:].to(device="cpu", dtype=torch.bfloat16)
         finally:
             if self.offload:
-                self._to_host()
+                if self.tp_size > 1:
+                    self._to_host_fast()
+                else:
+                    self._to_host()
         if not torch.isfinite(feature).all():
             raise ValueError("the text encoder returned nonfinite features")
         return feature

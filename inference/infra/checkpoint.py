@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 from collections import defaultdict
+from typing import Optional
 
 import torch
 from safetensors import safe_open
@@ -62,8 +63,84 @@ def _read(f, model: Magi2Transformer, name: str, target: torch.Tensor) -> torch.
 
 
 @torch.no_grad()
-def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi2Transformer:
-    """Build the model on ``device`` and fill it from ``ckpt_dir``; every parameter and buffer must be found."""
+def _load_module_(model: Magi2Transformer, submod, prefix: str, index: dict[str, str], device: torch.device) -> int:
+    """Fill ``submod`` from the checkpoint tensors under ``prefix``."""
+    submod.to_empty(device=device)
+    targets = submod.state_dict()
+    names = [f"{prefix}.{name}" for name in targets]
+    missing = sorted(set(names) - set(index))
+    if missing:
+        raise KeyError(f"{len(missing)} tensors missing from checkpoint, e.g. {missing[:5]}")
+    by_file = defaultdict(list)
+    for name in names:
+        by_file[index[name]].append(name)
+    for path, shard_names in sorted(by_file.items()):
+        with safe_open(path, framework="pt") as f:
+            for full_name in shard_names:
+                local_name = full_name[len(prefix) + 1 :]
+                target = targets[local_name]
+                tensor = _read(f, model, full_name, target)
+                if tensor.shape != target.shape or tensor.dtype != target.dtype:
+                    raise ValueError(
+                        f"{full_name}: checkpoint {tuple(tensor.shape)} {tensor.dtype}, "
+                        f"model {tuple(target.shape)} {target.dtype}"
+                    )
+                target.copy_(tensor)
+    return len(names)
+
+
+def _want_fp8(device: torch.device, fp8: Optional[bool]) -> bool:
+    if fp8 is not None:
+        return fp8
+    raw = os.environ.get("MAGI2_FP8", "auto").strip().lower()
+    if raw in ("", "auto"):
+        return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 9
+    if raw in ("1", "true", "on", "yes", "fp8"):
+        return True
+    if raw in ("0", "false", "off", "no", "bf16"):
+        return False
+    raise ValueError(f"MAGI2_FP8 must be auto, 1 or 0, got {raw!r}")
+
+
+@torch.no_grad()
+def _load_fp8_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi2Transformer:
+    """Build on meta and stage one layer at a time: load its BF16 weights, quantize in place, keep it resident."""
+    if os.environ.get("MAGI2_FP8_MODE", "high_fidelity").strip().lower() in ("turbo", "f2", "a2a"):
+        from inference.model.fp8_sm90_turbo import quantize_layer_fp8_
+    else:
+        from inference.model.fp8_sm90 import quantize_layer_fp8_
+
+    with torch.device("meta"):
+        model = Magi2Transformer(config)
+    index = _checkpoint_index(ckpt_dir)
+    all_targets = model.state_dict()
+    missing = sorted(set(all_targets) - set(index))
+    if missing:
+        raise KeyError(f"{len(missing)} tensors missing from {ckpt_dir}, e.g. {missing[:5]}")
+
+    loaded = _load_module_(model, model.pre_adapter, "pre_adapter", index, device)
+    model.reset_buffers()
+    loaded += _load_module_(model, model.post_adapter, "post_adapter", index, device)
+    for layer_idx, layer in enumerate(model.block.layers):
+        loaded += _load_module_(model, layer, f"block.layers.{layer_idx}", index, device)
+        quantize_layer_fp8_(layer)
+    unused = len(set(index) - set(all_targets))
+    print_rank_0(f"[magi2] loaded and quantized {loaded} tensors from {ckpt_dir} ({unused} unused)")
+    return model.eval()
+
+
+@torch.no_grad()
+def load_model(
+    config: ModelConfig, ckpt_dir: str, device: torch.device, *, fp8: Optional[bool] = None
+) -> Magi2Transformer:
+    """Build the model on ``device`` and fill it from ``ckpt_dir``; every parameter and buffer must be found.
+
+    On Hopper (SM90) and newer the transformer is quantized to native W8A8 FP8 while each layer is loaded, so all
+    layers remain resident on the GPU. Set ``MAGI2_FP8=0`` (or ``fp8=False``) for the BF16 path.
+    """
+    if _want_fp8(device, fp8):
+        return _load_fp8_model(config, ckpt_dir, device)
+
     with torch.device("meta"):
         model = Magi2Transformer(config)
     model.to_empty(device=device)
