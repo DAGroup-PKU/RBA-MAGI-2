@@ -106,21 +106,23 @@ def check_overlay():
         assert 0<d<=1
         return None
     with patch.object(ov,'Predictor',Predictor),patch.object(ov,'route',route),patch.object(ov,'apply',lambda *a:'sparse'):
-        for v,a,text in [(93600,176,925),(226800,431,925),(2025*13,92,925),(2025*7,51,4095)]:
-            valid=v+a+text;size=(valid+7)//8
-            seq=NS(V=v,valid=valid,total=size*8,perm=None)
-            for rank in range(8):
-                kv=KV();kv.rank=rank
-                model=NS(block=NS(layers=[None,None,NS(kv=kv)]));rec={}
-                with ov.overlay(model,seq,budget(v),rec,'spread'):
-                    for step in range(16):
-                        kv._current=step;kv._reuse=step in SKIP
-                        for layer in range(2,38):
-                            kv._seen=layer-2
-                            result=kv.attend(FakeQ(),None,None,seq,None)
-                            assert (result=='sparse')==((step,layer) in KEYS and v-rank*size>=4)
-                assert rec['visits']==104 and rec['calls']==104*int(v-rank*size>=4) and 'attend' not in vars(kv)
-    print('Passed 32 rank/geometry trajectories with 104 schedule visits',flush=True)
+        for front in (0, 1, 2):
+            for v,a,text in [(93600,176,925),(226800,431,925),(2025*13,92,925),(2025*7,51,4095)]:
+                valid=v+a+text;size=(valid+7)//8
+                seq=NS(V=v,valid=valid,total=size*8,perm=None)
+                for rank in range(8):
+                    kv=KV();kv.rank=rank
+                    layers=[None]*front + [NS(kv=kv)] + [None]*(2-front)
+                    model=NS(block=NS(layers=layers));rec={}
+                    with ov.overlay(model,seq,budget(v),rec,'spread',front=front):
+                        for step in range(16):
+                            kv._current=step;kv._reuse=step in SKIP
+                            for layer in range(front, 40 - front):
+                                kv._seen=layer - front
+                                result=kv.attend(FakeQ(),None,None,seq,None)
+                                assert (result=='sparse')==((step,layer) in KEYS and v-rank*size>=4)
+                    assert rec['visits']==104 and rec['calls']==104*int(v-rank*size>=4) and 'attend' not in vars(kv)
+    print('Passed 96 front(0/1/2) x rank/geometry trajectories with 104 schedule visits',flush=True)
 
 if __name__=='__main__':
     check_policy();check_overlay()

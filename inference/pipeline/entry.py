@@ -28,6 +28,7 @@ import torch.distributed as dist
 
 from inference.backends import (
     DRAM_MODES,
+    FA4_REBALANCE_MODES,
     KERNEL_BACKENDS,
     QUANT_MODES,
     SPARSE_MODES,
@@ -100,8 +101,14 @@ def parse_args():
     )
     p.add_argument(
         "--b300-step-cache",
-        default=os.environ.get("MAGI2_B300_CACHE", "s8"),
-        help="B300 step cache schedule: s8 (default searched Cache-DiT S8 plan), dense/off, or legacy one/two/three/five.",
+        default=os.environ.get("MAGI2_B300_CACHE", "agy_hybrid"),
+        help="B300 step cache schedule: agy_hybrid / s8 (default AGY-Hybrid-ShardedKV F0B0), agy_hybrid_v080, agy_hybrid_f1b1, s8_legacy (Cache-DiT F2B2), dense/off, or legacy one..five.",
+    )
+    p.add_argument(
+        "--b300-fa4-rebalance",
+        choices=list(FA4_REBALANCE_MODES),
+        default=os.environ.get("MAGI2_B300_FA4_REBALANCE", "v5"),
+        help="Bit-exact B300 FA4 load balancing across 8 GPUs: v5 (default, closed-loop + in-place Q), v4 (open-loop water-fill), or off.",
     )
     p.add_argument(
         "--nvfp4-model-path",
@@ -178,6 +185,7 @@ def main():
         sparse_mode=args.sparse,
         b300_preset=args.b300_preset,
         b300_step_cache=args.b300_step_cache,
+        b300_fa4_rebalance=args.b300_fa4_rebalance,
         nvfp4_model_path=args.nvfp4_model_path,
         nvme_cache_dir=args.nvme_cache_dir,
         resident_moe_layers=args.resident_moe_layers,

@@ -45,12 +45,48 @@ KERNEL_BACKENDS = ("auto", "b300", "pro6000", "hopper", "upstream")
 DRAM_MODES = ("auto", "in_memory", "nvme_64g")
 QUANT_MODES = ("auto", "nvfp4", "fp8", "bf16")
 SPARSE_MODES = ("auto", "protect", "late384", "last2", "off")
+FA4_REBALANCE_MODES = ("v5", "v4", "off")
 
-# Searched B300 (SM103) fast inference configuration:
-#   - Cache-DiT S8: skip {5,6,8,9,10,12,13,14} middle 36 layers (front=2, back=2, order=1, gain=0.65, feedback=0.7)
+# Searched & AGY-optimized B300 (SM103) fast inference configuration:
+#   - Default (`agy_hybrid` / `s8` / `fast`): AGY-Hybrid-ShardedKV (Stage 6 locked champion:
+#       skip {5,6,8,9,10,12,13,14}, front=0, back=0 -> 320 video blocks, 1/8 sharded BF16 Video KV
+#       saving 29.10 GiB/GPU VRAM, zero cache-dit dep via log-SNR LambdaVideoResidual(v=0.70, max_ratio=1.5, fb=0.50))
 #   - Default SM103 T2V overlay: stable Protect, 104 calls over five full steps.
-#   - Legacy alternatives: `late384` (step 15, 34 inner layers)
-#     or `last2` (steps 11 & 15, budget 384, alpha 1, trim 1).
+#   - Bit-exact FA4 load balancing: AGY v5 (closed-loop 3-step rate feedback + receiver in-place Q projection)
+#     or AGY v4 (open-loop water-filling), strictly bit-exact (max_abs=0.0).
+#   - Legacy cache/sparse options: `s8_legacy` (replicated Cache-DiT front=2/back=2), `late384`, `last2`.
+B300_AGY_HYBRID_KWARGS: dict[str, Any] = {
+    "skip": (5, 6, 8, 9, 10, 12, 13, 14),
+    "front": 0,
+    "back": 0,
+    "video_coeff": 0.70,
+    "max_ratio": 1.5,
+    "feedback": 0.50,
+    "video_shift": 7.0,
+}
+B300_AGY_HYBRID_PRESETS: dict[str, dict[str, Any]] = {
+    "agy_hybrid": B300_AGY_HYBRID_KWARGS,
+    "s8": B300_AGY_HYBRID_KWARGS,
+    "fast": B300_AGY_HYBRID_KWARGS,
+    "agy_hybrid_v080": {
+        "skip": (5, 6, 8, 9, 10, 12, 13, 14),
+        "front": 0,
+        "back": 0,
+        "video_coeff": 0.80,
+        "max_ratio": 2.0,
+        "feedback": 0.70,
+        "video_shift": 7.0,
+    },
+    "agy_hybrid_f1b1": {
+        "skip": (5, 6, 8, 9, 10, 12, 13, 14),
+        "front": 1,
+        "back": 1,
+        "video_coeff": 0.80,
+        "max_ratio": 2.0,
+        "feedback": 0.70,
+        "video_shift": 7.0,
+    },
+}
 B300_S8_CACHE_KWARGS: dict[str, Any] = {
     "skip": (5, 6, 8, 9, 10, 12, 13, 14),
     "front": 2,
@@ -72,7 +108,8 @@ class BackendOptions:
     quant_mode: str = "auto"
     sparse_mode: str = "auto"
     b300_preset: str = "stack9"
-    b300_step_cache: str = "s8"
+    b300_step_cache: str = "agy_hybrid"
+    b300_fa4_rebalance: str = "v5"
     nvfp4_model_path: Optional[str] = None
     nvme_cache_dir: Optional[str] = None
     resident_moe_layers: Optional[int] = None
@@ -105,7 +142,7 @@ def resolve_kernel_backend(requested: str = "auto", device: Optional[torch.devic
 
 
 class B300AcceleratedPipeline(Magi2Pipeline):
-    """8x B300 (`SM100/SM103`) pipeline wrapping `rba_magi2.install(preset)` + `magi_cache` + `magi_sparse`."""
+    """8x B300 (`SM100/SM103`) pipeline wrapping `rba_magi2.install(preset)` + AGY-Hybrid-ShardedKV + Protect104 + AGY FA4 Rebalance."""
 
     def __init__(self, config: Magi2Config, device: torch.device, opts: BackendOptions) -> None:
         super().__init__(config, device)
@@ -115,19 +152,56 @@ class B300AcceleratedPipeline(Magi2Pipeline):
         self._b300_long = None
         print_rank_0(
             f"[b300] Installed rba_magi2 preset={opts.b300_preset!r} "
-            f"(step_cache={opts.b300_step_cache!r}, sparse={opts.sparse_mode!r})"
+            f"(step_cache={opts.b300_step_cache!r}, sparse={opts.sparse_mode!r}, "
+            f"fa4_rebalance={opts.b300_fa4_rebalance!r})"
         )
+
+    def _get_exchange(self):
+        impl = getattr(self, "_b300_long", None)
+        if impl is not None and getattr(impl, "buffer", None) is not None:
+            return impl.buffer
+        from rba_magi2.kernels import neon_shared
+        return neon_shared._arena
+
+    def _make_fa4_rebalancer(self, dev: torch.device):
+        mode = (getattr(self._b300_opts, "b300_fa4_rebalance", "v5") or "v5").strip().lower()
+        if mode not in FA4_REBALANCE_MODES:
+            raise ValueError(f"Unsupported --b300-fa4-rebalance {mode!r}; choose from {FA4_REBALANCE_MODES}")
+        if (
+            mode == "off"
+            or self._b300_opts.b300_preset != "stack9"
+            or parallel.world_size() != 8
+            or not torch.distributed.is_initialized()
+            or dev.type != "cuda"
+            or torch.cuda.get_device_capability(dev) != (10, 3)
+        ):
+            return None
+        if mode == "v5":
+            from rba_magi2.kernels.attn_fa4_rebalance_v5 import FA4RebalancerV5
+            return FA4RebalancerV5(self._get_exchange)
+        from rba_magi2.kernels.attn_fa4_rebalance_v4 import FA4RebalancerV4
+        return FA4RebalancerV4(self._get_exchange)
+
+    def _generate_dense(self, request: Request):
+        rebal = self._make_fa4_rebalancer(self.device)
+        if rebal is not None:
+            from rba_magi2.kernels.attnopt import use_fa4_rebalancer
+            with use_fa4_rebalancer(rebal):
+                return super().generate(request)
+        return super().generate(request)
 
     @torch.no_grad()
     def generate(self, request: Request):
-        cache_mode = (self._b300_opts.b300_step_cache or "s8").strip().lower()
+        cache_mode = (self._b300_opts.b300_step_cache or "agy_hybrid").strip().lower()
         sparse_mode = (self._b300_opts.sparse_mode or "auto").strip().lower()
-        use_s8_cache = cache_mode in ("s8", "fast")
+        use_hybrid_cache = cache_mode in B300_AGY_HYBRID_PRESETS
+        use_legacy_s8_cache = cache_mode == "s8_legacy"
+        use_s8_cache = use_hybrid_cache or use_legacy_s8_cache
         use_legacy_cache = cache_mode in ("one", "two", "three", "five")
         if sparse_mode not in SPARSE_MODES:
             raise ValueError(f"Unsupported sparse mode {sparse_mode!r}")
         if sparse_mode == "protect" and not use_s8_cache:
-            raise ValueError("Protect requires --b300-step-cache s8")
+            raise ValueError("Protect requires --b300-step-cache agy_hybrid (or s8 / s8_legacy)")
 
         if sparse_mode == "protect" and (request.image is not None or request.reference_groups):
             raise ValueError("Protect requires T2V without references")
@@ -135,11 +209,11 @@ class B300AcceleratedPipeline(Magi2Pipeline):
             if sparse_mode == "protect":
                 raise ValueError("S8 + Protect requires 16 steps")
             print_rank_0("[b300] Falling back to dense for a non-16-step request")
-            return super().generate(request)
+            return self._generate_dense(request)
         if (not use_s8_cache and not use_legacy_cache) or request.image is not None or bool(request.reference_groups):
             if (use_s8_cache or use_legacy_cache) and (request.image is not None or bool(request.reference_groups)):
-                print_rank_0("[b300] Falling back to dense stack9 for I2V/R2V request (S8 cache + sparse overlay is T2V-only).")
-            return super().generate(request)
+                print_rank_0("[b300] Falling back to dense stack9 for I2V/R2V request (step cache + sparse overlay is T2V-only).")
+            return self._generate_dense(request)
 
         if request.resolution not in SIZES:
             raise ValueError(f"resolution {request.resolution!r} not in {list(SIZES)}")
@@ -180,7 +254,6 @@ class B300AcceleratedPipeline(Magi2Pipeline):
         )
 
         import magi_cache
-        from magi_cache.dit import Plan
 
         video_noise = sample_noise((1, ec.z_dim, *grid), seed=request.seed, stream="base_video", device=dev)[0]
         audio_noise = sample_noise((1, A, 64), seed=request.seed, stream="base_audio", device=dev)[0]
@@ -193,11 +266,17 @@ class B300AcceleratedPipeline(Magi2Pipeline):
                 torch.cuda.get_device_capability(dev),
             )
             if sparse_mode == "auto" and resolved != "protect":
-                print_rank_0(f"[b300] Protect unavailable for this request, using S8 + {resolved}")
+                print_rank_0(f"[b300] Protect unavailable for this request, using {cache_mode} + {resolved}")
             sparse_spec = B300_SPARSE_SPECS.get(resolved)
-            plan = Plan(**B300_S8_CACHE_KWARGS)
+            if use_hybrid_cache:
+                from magi_cache.sharded_hybrid import HybridPlan
+                plan = HybridPlan(**B300_AGY_HYBRID_PRESETS[cache_mode])
+            else:
+                from magi_cache.dit import Plan
+                plan = Plan(**B300_S8_CACHE_KWARGS)
+            rebal = self._make_fa4_rebalancer(dev) if use_hybrid_cache else None
             cache_stats: dict[str, Any] = {}
-            with s8_scope(self, seq, plan, cache_stats, resolved, sparse_spec) as sparse_stats:
+            with s8_scope(self, seq, plan, cache_stats, resolved, sparse_spec, fa4_rebalancer=rebal) as sparse_stats:
                 video, audio = denoise(
                     self.model,
                     seq,
@@ -208,11 +287,14 @@ class B300AcceleratedPipeline(Magi2Pipeline):
                     video_shift=ec.shift,
                     audio_shift=ec.audio_shift,
                 )
+            kv_info = f" kv_cache_gib={cache_stats['peak_kv_gib']}" if "peak_kv_gib" in cache_stats else ""
             print_rank_0(
-                f"[b300] S8 cache + sparse ({resolved}) done: "
-                f"cache_hits={len(cache_stats.get('cache_dit_hits', []))}, sparse_calls={sparse_stats.get('sparse_calls', 0)} "
+                f"[b300] {cache_mode} + sparse ({resolved}) done: "
+                f"cache_hits={len(cache_stats.get('cache_dit_hits', []))},{kv_info} "
+                f"sparse_calls={sparse_stats.get('sparse_calls', 0)} "
                 f"schedule_visits={sparse_stats.get('visits', 0)} video_tokens={seq.V} valid={seq.valid} "
-                f"neon_long_calls={sparse_stats.get('neon_long_calls', 0)}"
+                f"neon_long_calls={sparse_stats.get('neon_long_calls', 0)} "
+                f"fa4_rebalance={self._b300_opts.b300_fa4_rebalance if rebal is not None else 'off'}"
             )
         else:
             with magi_cache.forward_for(self.model, seq, ec.num_inference_steps, schedule=cache_mode) as fwd:
