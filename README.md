@@ -150,6 +150,26 @@ Audited full 40-layer 482B strict 16-step H200 long-video results (`--hopper-tie
 
 Batch execution via [`scripts/run_demo.sh`](scripts/run_demo.sh) supports the same switches (`KERNEL_BACKEND`, `DRAM_MODE`, `QUANT_MODE`, `HOPPER_TIER`, `SPARSE_MODE`, `GPUS`).
 
+## ComfyUI Integration & Workflows
+
+This repository works directly as a ComfyUI custom node package (no third-party custom nodes required; wires into ComfyUI's built-in `LoadImage`, `LoadAudio`, `CreateVideo`, and `SaveVideo`):
+
+```bash
+cd /path/to/ComfyUI/custom_nodes
+git clone https://github.com/DAGroup-PKU/RBA-MAGI-2.git
+cd RBA-MAGI-2 && pip install -r requirements.txt
+```
+
+Drag and drop any preset workflow from [`comfyui/workflows/`](comfyui/workflows/) onto the ComfyUI canvas (see [`comfyui/README.md`](comfyui/README.md) for node reference and single-GPU vs multi-GPU `torchrun` notes):
+
+- [`rba_magi2_t2v.json`](comfyui/workflows/rba_magi2_t2v.json) — Text-to-Video + 44.1 kHz Stereo Audio (8× B300 default, switchable to PRO 6000 / H200)
+- [`rba_magi2_i2v.json`](comfyui/workflows/rba_magi2_i2v.json) — Image-to-Video + Synchronized Audio (`LoadImage` → `RBAMagi2Generate`)
+- [`rba_magi2_r2v.json`](comfyui/workflows/rba_magi2_r2v.json) — Reference-to-Video (`LoadImage` + `LoadAudio` → `RBAMagi2Reference` → `RBAMagi2Generate`)
+- [`rba_magi2_single_gpu_pro6000_nvfp4.json`](comfyui/workflows/rba_magi2_single_gpu_pro6000_nvfp4.json) — 1× RTX PRO 6000 96 GB NVFP4 (`nvme_64g` / `in_memory`)
+- [`rba_magi2_hopper_lowgpu_30s.json`](comfyui/workflows/rba_magi2_hopper_lowgpu_30s.json) — 1–8× H200/H100 Tiered Low-GPU & Long-Video (15s / 30s)
+
+For offline CPU validation of the ComfyUI nodes and workflow JSONs run `PYTHONPATH=. python tests/comfyui_workflow.py`.
+
 ## Key Options
 
 | Flag | Values | Description |
