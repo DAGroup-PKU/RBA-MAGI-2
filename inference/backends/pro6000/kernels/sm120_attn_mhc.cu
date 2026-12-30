@@ -776,6 +776,105 @@ void mhc_post_mix_sm120_kernel(
   }
 }
 
+template <bool kUsePdl>
+__global__ __launch_bounds__(256, 3)
+void mhc_post_mix_inplace_sm120_kernel(
+    __nv_bfloat16* __restrict__ s_ptr,             // [T, 4, 6144] (read + written in-place!)
+    const __nv_bfloat16* __restrict__ out_ptr,     // [T, 6144] (produced by upstream kernel!)
+    const __nv_bfloat16* __restrict__ h_post_ptr,  // [T, 4]
+    const __nv_bfloat16* __restrict__ h_res_ptr) { // [T, 4, 4]
+  constexpr int64_t kRowU4 = 768;
+  const int64_t pid = static_cast<int64_t>(blockIdx.x);
+  const int64_t t = pid / 3LL;
+  const int64_t col_u4 = (pid % 3LL) * 256LL + static_cast<int64_t>(threadIdx.x);
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+
+  uint32_t hp_lo = 0, hp_hi = 0;
+  uint4 hr0 = make_uint4(0, 0, 0, 0), hr1 = make_uint4(0, 0, 0, 0);
+  if (lane == 0) {
+    uint2 hp = __ldg(reinterpret_cast<const uint2*>(h_post_ptr + t * 4LL));
+    hp_lo = hp.x;
+    hp_hi = hp.y;
+    const uint4* hr_p = reinterpret_cast<const uint4*>(h_res_ptr + t * 16LL);
+    hr0 = __ldg(hr_p + 0);
+    hr1 = __ldg(hr_p + 1);
+  }
+  hp_lo = __shfl_sync(0xFFFFFFFFu, hp_lo, 0);
+  hp_hi = __shfl_sync(0xFFFFFFFFu, hp_hi, 0);
+  hr0.x = __shfl_sync(0xFFFFFFFFu, hr0.x, 0);
+  hr0.y = __shfl_sync(0xFFFFFFFFu, hr0.y, 0);
+  hr0.z = __shfl_sync(0xFFFFFFFFu, hr0.z, 0);
+  hr0.w = __shfl_sync(0xFFFFFFFFu, hr0.w, 0);
+  hr1.x = __shfl_sync(0xFFFFFFFFu, hr1.x, 0);
+  hr1.y = __shfl_sync(0xFFFFFFFFu, hr1.y, 0);
+  hr1.z = __shfl_sync(0xFFFFFFFFu, hr1.z, 0);
+  hr1.w = __shfl_sync(0xFFFFFFFFu, hr1.w, 0);
+
+  float2 p01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hp_lo));
+  float2 p23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hp_hi));
+  const float p[4] = {p01.x, p01.y, p23.x, p23.y};
+
+  float r_lo[8], r_hi[8];
+  bf16x8_to_f32x8(hr0, r_lo);
+  bf16x8_to_f32x8(hr1, r_hi);
+  const float R[4][4] = {
+      {r_lo[0], r_lo[1], r_lo[2], r_lo[3]},
+      {r_lo[4], r_lo[5], r_lo[6], r_lo[7]},
+      {r_hi[0], r_hi[1], r_hi[2], r_hi[3]},
+      {r_hi[4], r_hi[5], r_hi[6], r_hi[7]}};
+
+  uint4* sg = reinterpret_cast<uint4*>(s_ptr);
+  const int64_t base_t = t * 4LL * kRowU4 + col_u4;
+  uint4 u0 = sg[base_t + 0LL * kRowU4];
+  uint4 u1 = sg[base_t + 1LL * kRowU4];
+  uint4 u2 = sg[base_t + 2LL * kRowU4];
+  uint4 u3 = sg[base_t + 3LL * kRowU4];
+
+  float x0[8], x1[8], x2[8], x3[8];
+  bf16x8_to_f32x8(u0, x0);
+  bf16x8_to_f32x8(u1, x1);
+  bf16x8_to_f32x8(u2, x2);
+  bf16x8_to_f32x8(u3, x3);
+
+  float acc[4][8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float a = fmaf(x0[k], R[i][0], 0.0f);
+      a = fmaf(x1[k], R[i][1], a);
+      a = fmaf(x2[k], R[i][2], a);
+      a = fmaf(x3[k], R[i][3], a);
+      acc[i][k] = a;
+    }
+  }
+
+  if constexpr (kUsePdl) {
+    pdl_wait();
+  }
+
+  const uint4* og = reinterpret_cast<const uint4*>(out_ptr) + t * kRowU4 + col_u4;
+  uint4 br_u4 = kUsePdl ? ld_cg_u4(og) : __ldg(og);
+  float br[8];
+  bf16x8_to_f32x8(br_u4, br);
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float y[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      y[k] = fmaf(p[i], br[k], acc[i][k]);
+    }
+    uint4 yu4 = f32x8_to_bf16x8(y);
+    if constexpr (kUsePdl) st_cg_u4(sg + base_t + i * kRowU4, yu4);
+    else sg[base_t + i * kRowU4] = yu4;
+  }
+
+  if constexpr (kUsePdl) {
+    pdl_launch();
+  }
+}
+
 // ============================================================================
 // 3A. 1-Pass Register-Resident Multi-Modality `RMSNorm(6144)` + SM120 PDL
 //     3-Slice BF16 Tensor Core `linear_g` (6144 -> 64 FP32, ZERO `x.float()`!)
@@ -1328,6 +1427,380 @@ void receive_gate_sm120_kernel(
   }
 }
 
+// ============================================================================
+// 3E. Single-GPU (`ws=1`) Contiguous Split Q/K/V RoPE & Fused Sink+Gate Kernels
+// ============================================================================
+
+template <bool kMulti, int kRopeDim, bool kUsePdl>
+__global__ __launch_bounds__(256, 4)
+void rms_rope_qkv_split_sm120_kernel(
+    const __nv_bfloat16* __restrict__ qkv_ptr,  // [rows, 80, 128]
+    const float* __restrict__ wq_ptr,           // [M_mod, 128] FP32
+    const float* __restrict__ wk_ptr,           // [M_mod, 128] FP32
+    const int64_t* __restrict__ inv_perm_ptr,   // [rows]
+    const float* __restrict__ rope_ptr,         // [rows, kRopeDim] FP32
+    __nv_bfloat16* __restrict__ q_ptr,          // [rows, 64, 128] contiguous BSHD
+    __nv_bfloat16* __restrict__ k_ptr,          // [rows, 8, 128] contiguous BSHD
+    __nv_bfloat16* __restrict__ v_ptr,          // [rows, 8, 128] contiguous BSHD
+    int64_t rows,
+    int64_t M1,
+    int64_t M2,
+    float eps) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int hw = tid >> 4;
+  const int lane = tid & 31;
+  const int sub = lane & 15;
+  const int base_lane = lane & 16;
+  const uint32_t sub_mask = (lane < 16) ? 0x0000FFFFu : 0xFFFF0000u;
+
+  const int64_t src = __ldg(inv_perm_ptr + row);
+  int m_idx = 0;
+  if constexpr (kMulti) {
+    m_idx = static_cast<int>(src >= M1) + static_cast<int>(src >= M2);
+  }
+
+  float wq_r[8], wk_r[8];
+  {
+    const float4* wq4 = reinterpret_cast<const float4*>(wq_ptr + m_idx * 128 + sub * 8);
+    const float4* wk4 = reinterpret_cast<const float4*>(wk_ptr + m_idx * 128 + sub * 8);
+    float4 q0 = __ldg(wq4 + 0), q1 = __ldg(wq4 + 1);
+    float4 k0 = __ldg(wk4 + 0), k1 = __ldg(wk4 + 1);
+    wq_r[0] = q0.x; wq_r[1] = q0.y; wq_r[2] = q0.z; wq_r[3] = q0.w;
+    wq_r[4] = q1.x; wq_r[5] = q1.y; wq_r[6] = q1.z; wq_r[7] = q1.w;
+    wk_r[0] = k0.x; wk_r[1] = k0.y; wk_r[2] = k0.z; wk_r[3] = k0.w;
+    wk_r[4] = k1.x; wk_r[5] = k1.y; wk_r[6] = k1.z; wk_r[7] = k1.w;
+  }
+
+  float cos_r[8], ssin_r[8];
+  int partner_lane = lane ^ 8;
+  if constexpr (kRopeDim == 128) {
+    const int u_base = (sub & 7) * 8;
+    const float sign = (sub < 8) ? -1.0f : 1.0f;
+    const float* rp = rope_ptr + row * 128LL;
+    float4 s0 = __ldg(reinterpret_cast<const float4*>(rp + u_base));
+    float4 s1 = __ldg(reinterpret_cast<const float4*>(rp + u_base + 4));
+    float4 c0 = __ldg(reinterpret_cast<const float4*>(rp + 64 + u_base));
+    float4 c1 = __ldg(reinterpret_cast<const float4*>(rp + 64 + u_base + 4));
+    ssin_r[0] = sign * s0.x; ssin_r[1] = sign * s0.y; ssin_r[2] = sign * s0.z; ssin_r[3] = sign * s0.w;
+    ssin_r[4] = sign * s1.x; ssin_r[5] = sign * s1.y; ssin_r[6] = sign * s1.z; ssin_r[7] = sign * s1.w;
+    cos_r[0] = c0.x; cos_r[1] = c0.y; cos_r[2] = c0.z; cos_r[3] = c0.w;
+    cos_r[4] = c1.x; cos_r[5] = c1.y; cos_r[6] = c1.z; cos_r[7] = c1.w;
+  } else {
+    partner_lane = base_lane + ((sub < 6) ? (sub + 6) : ((sub < 12) ? (sub - 6) : sub));
+    if (sub < 12) {
+      const int u_base = ((sub < 6) ? sub : (sub - 6)) * 8;
+      const float sign = (sub < 6) ? -1.0f : 1.0f;
+      const float* rp = rope_ptr + row * 96LL;
+      float4 s0 = __ldg(reinterpret_cast<const float4*>(rp + u_base));
+      float4 s1 = __ldg(reinterpret_cast<const float4*>(rp + u_base + 4));
+      float4 c0 = __ldg(reinterpret_cast<const float4*>(rp + 48 + u_base));
+      float4 c1 = __ldg(reinterpret_cast<const float4*>(rp + 48 + u_base + 4));
+      ssin_r[0] = sign * s0.x; ssin_r[1] = sign * s0.y; ssin_r[2] = sign * s0.z; ssin_r[3] = sign * s0.w;
+      ssin_r[4] = sign * s1.x; ssin_r[5] = sign * s1.y; ssin_r[6] = sign * s1.z; ssin_r[7] = sign * s1.w;
+      cos_r[0] = c0.x; cos_r[1] = c0.y; cos_r[2] = c0.z; cos_r[3] = c0.w;
+      cos_r[4] = c1.x; cos_r[5] = c1.y; cos_r[6] = c1.z; cos_r[7] = c1.w;
+    } else {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        ssin_r[k] = 0.0f;
+        cos_r[k] = 1.0f;
+      }
+    }
+  }
+
+  if constexpr (kUsePdl) {
+    pdl_wait();
+  }
+
+  const uint4* qkv_u4 = reinterpret_cast<const uint4*>(qkv_ptr) + src * (80LL * 16LL);
+  uint4* q_u4 = reinterpret_cast<uint4*>(q_ptr) + row * (64LL * 16LL);
+  uint4* k_u4 = reinterpret_cast<uint4*>(k_ptr) + row * (8LL * 16LL);
+  uint4* v_u4 = reinterpret_cast<uint4*>(v_ptr) + row * (8LL * 16LL);
+
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int q_h = it * 16 + hw;
+    uint4 raw_u4 = kUsePdl ? ld_cg_u4(qkv_u4 + q_h * 16 + sub)
+                           : ld_stream_u4(qkv_u4 + q_h * 16 + sub);
+    float vf[8];
+    bf16x8_to_f32x8(raw_u4, vf);
+
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sq = fmaf(vf[k], vf[k], sq);
+    sq += __shfl_xor_sync(sub_mask, sq, 1);
+    sq += __shfl_xor_sync(sub_mask, sq, 2);
+    sq += __shfl_xor_sync(sub_mask, sq, 4);
+    sq += __shfl_xor_sync(sub_mask, sq, 8);
+    const float inv_rms = rsqrtf(sq * 0.0078125f + eps);
+
+#pragma unroll
+    for (int k = 0; k < 8; ++k) vf[k] = (vf[k] * inv_rms) * wq_r[k];
+
+    float rot[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float p = (kRopeDim == 128)
+                    ? __shfl_xor_sync(sub_mask, vf[k], 8)
+                    : __shfl_sync(sub_mask, vf[k], partner_lane);
+      rot[k] = vf[k] * cos_r[k] + p * ssin_r[k];
+    }
+    q_u4[q_h * 16 + sub] = f32x8_to_bf16x8(rot);
+  }
+
+  {
+    const int head_idx = 64 + hw;
+    uint4 raw_u4 = kUsePdl ? ld_cg_u4(qkv_u4 + head_idx * 16 + sub)
+                           : ld_stream_u4(qkv_u4 + head_idx * 16 + sub);
+    if (hw < 8) {
+      float vf[8];
+      bf16x8_to_f32x8(raw_u4, vf);
+      float sq = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) sq = fmaf(vf[k], vf[k], sq);
+      sq += __shfl_xor_sync(sub_mask, sq, 1);
+      sq += __shfl_xor_sync(sub_mask, sq, 2);
+      sq += __shfl_xor_sync(sub_mask, sq, 4);
+      sq += __shfl_xor_sync(sub_mask, sq, 8);
+      const float inv_rms = rsqrtf(sq * 0.0078125f + eps);
+
+#pragma unroll
+      for (int k = 0; k < 8; ++k) vf[k] = (vf[k] * inv_rms) * wk_r[k];
+
+      float rot[8];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        float p = (kRopeDim == 128)
+                      ? __shfl_xor_sync(sub_mask, vf[k], 8)
+                      : __shfl_sync(sub_mask, vf[k], partner_lane);
+        rot[k] = vf[k] * cos_r[k] + p * ssin_r[k];
+      }
+      k_u4[hw * 16 + sub] = f32x8_to_bf16x8(rot);
+    } else {
+      v_u4[(hw - 8) * 16 + sub] = raw_u4;
+    }
+  }
+
+  if constexpr (kUsePdl) {
+    pdl_launch();
+  }
+}
+
+template <bool kMulti, int kRopeDim, bool kUsePdl>
+__global__ __launch_bounds__(256, 4)
+void rms_rope_qkv_scatter_sm120_kernel(
+    const __nv_bfloat16* __restrict__ qkv_chunk_ptr,  // [chunk_rows, 80, 128]
+    const float* __restrict__ wq_ptr,                 // [M_mod, 128] FP32
+    const float* __restrict__ wk_ptr,                 // [M_mod, 128] FP32
+    const int64_t* __restrict__ perm_ptr,             // [total_rows] maps modality-sorted -> seq idx
+    const float* __restrict__ rope_ptr,               // [total_rows, kRopeDim] FP32
+    __nv_bfloat16* __restrict__ q_ptr,                // [total_rows, 64, 128] contiguous BSHD
+    __nv_bfloat16* __restrict__ k_ptr,                // [total_rows, 8, 128] contiguous BSHD
+    __nv_bfloat16* __restrict__ v_ptr,                // [total_rows, 8, 128] contiguous BSHD
+    int64_t row_offset,
+    int64_t M1,
+    int64_t M2,
+    float eps) {
+  const int64_t loc_row = static_cast<int64_t>(blockIdx.x);
+  const int64_t src_global = row_offset + loc_row;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int hw = tid >> 4;
+  const int lane = tid & 31;
+  const int sub = lane & 15;
+  const int base_lane = lane & 16;
+  const uint32_t sub_mask = (lane < 16) ? 0x0000FFFFu : 0xFFFF0000u;
+
+  const int64_t dst_seq = __ldg(perm_ptr + src_global);
+  int m_idx = 0;
+  if constexpr (kMulti) {
+    m_idx = static_cast<int>(src_global >= M1) + static_cast<int>(src_global >= M2);
+  }
+
+  float wq_r[8], wk_r[8];
+  {
+    const float4* wq4 = reinterpret_cast<const float4*>(wq_ptr + m_idx * 128 + sub * 8);
+    const float4* wk4 = reinterpret_cast<const float4*>(wk_ptr + m_idx * 128 + sub * 8);
+    float4 q0 = __ldg(wq4 + 0), q1 = __ldg(wq4 + 1);
+    float4 k0 = __ldg(wk4 + 0), k1 = __ldg(wk4 + 1);
+    wq_r[0] = q0.x; wq_r[1] = q0.y; wq_r[2] = q0.z; wq_r[3] = q0.w;
+    wq_r[4] = q1.x; wq_r[5] = q1.y; wq_r[6] = q1.z; wq_r[7] = q1.w;
+    wk_r[0] = k0.x; wk_r[1] = k0.y; wk_r[2] = k0.z; wk_r[3] = k0.w;
+    wk_r[4] = k1.x; wk_r[5] = k1.y; wk_r[6] = k1.z; wk_r[7] = k1.w;
+  }
+
+  float cos_r[8], ssin_r[8];
+  int partner_lane = lane ^ 8;
+  if constexpr (kRopeDim == 128) {
+    const int u_base = (sub & 7) * 8;
+    const float sign = (sub < 8) ? -1.0f : 1.0f;
+    const float* rp = rope_ptr + dst_seq * 128LL;
+    float4 s0 = __ldg(reinterpret_cast<const float4*>(rp + u_base));
+    float4 s1 = __ldg(reinterpret_cast<const float4*>(rp + u_base + 4));
+    float4 c0 = __ldg(reinterpret_cast<const float4*>(rp + 64 + u_base));
+    float4 c1 = __ldg(reinterpret_cast<const float4*>(rp + 64 + u_base + 4));
+    ssin_r[0] = sign * s0.x; ssin_r[1] = sign * s0.y; ssin_r[2] = sign * s0.z; ssin_r[3] = sign * s0.w;
+    ssin_r[4] = sign * s1.x; ssin_r[5] = sign * s1.y; ssin_r[6] = sign * s1.z; ssin_r[7] = sign * s1.w;
+    cos_r[0] = c0.x; cos_r[1] = c0.y; cos_r[2] = c0.z; cos_r[3] = c0.w;
+    cos_r[4] = c1.x; cos_r[5] = c1.y; cos_r[6] = c1.z; cos_r[7] = c1.w;
+  } else {
+    partner_lane = base_lane + ((sub < 6) ? (sub + 6) : ((sub < 12) ? (sub - 6) : sub));
+    if (sub < 12) {
+      const int u_base = ((sub < 6) ? sub : (sub - 6)) * 8;
+      const float sign = (sub < 6) ? -1.0f : 1.0f;
+      const float* rp = rope_ptr + dst_seq * 96LL;
+      float4 s0 = __ldg(reinterpret_cast<const float4*>(rp + u_base));
+      float4 s1 = __ldg(reinterpret_cast<const float4*>(rp + u_base + 4));
+      float4 c0 = __ldg(reinterpret_cast<const float4*>(rp + 48 + u_base));
+      float4 c1 = __ldg(reinterpret_cast<const float4*>(rp + 48 + u_base + 4));
+      ssin_r[0] = sign * s0.x; ssin_r[1] = sign * s0.y; ssin_r[2] = sign * s0.z; ssin_r[3] = sign * s0.w;
+      ssin_r[4] = sign * s1.x; ssin_r[5] = sign * s1.y; ssin_r[6] = sign * s1.z; ssin_r[7] = sign * s1.w;
+      cos_r[0] = c0.x; cos_r[1] = c0.y; cos_r[2] = c0.z; cos_r[3] = c0.w;
+      cos_r[4] = c1.x; cos_r[5] = c1.y; cos_r[6] = c1.z; cos_r[7] = c1.w;
+    } else {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        ssin_r[k] = 0.0f;
+        cos_r[k] = 1.0f;
+      }
+    }
+  }
+
+  if constexpr (kUsePdl) {
+    pdl_wait();
+  }
+
+  const uint4* qkv_u4 = reinterpret_cast<const uint4*>(qkv_chunk_ptr) + loc_row * (80LL * 16LL);
+  uint4* q_u4 = reinterpret_cast<uint4*>(q_ptr) + dst_seq * (64LL * 16LL);
+  uint4* k_u4 = reinterpret_cast<uint4*>(k_ptr) + dst_seq * (8LL * 16LL);
+  uint4* v_u4 = reinterpret_cast<uint4*>(v_ptr) + dst_seq * (8LL * 16LL);
+
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int q_h = it * 16 + hw;
+    uint4 raw_u4 = kUsePdl ? ld_cg_u4(qkv_u4 + q_h * 16 + sub)
+                           : ld_stream_u4(qkv_u4 + q_h * 16 + sub);
+    float vf[8];
+    bf16x8_to_f32x8(raw_u4, vf);
+
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sq = fmaf(vf[k], vf[k], sq);
+    sq += __shfl_xor_sync(sub_mask, sq, 1);
+    sq += __shfl_xor_sync(sub_mask, sq, 2);
+    sq += __shfl_xor_sync(sub_mask, sq, 4);
+    sq += __shfl_xor_sync(sub_mask, sq, 8);
+    const float inv_rms = rsqrtf(sq * 0.0078125f + eps);
+
+#pragma unroll
+    for (int k = 0; k < 8; ++k) vf[k] = (vf[k] * inv_rms) * wq_r[k];
+
+    float rot[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float p = (kRopeDim == 128)
+                    ? __shfl_xor_sync(sub_mask, vf[k], 8)
+                    : __shfl_sync(sub_mask, vf[k], partner_lane);
+      rot[k] = vf[k] * cos_r[k] + p * ssin_r[k];
+    }
+    q_u4[q_h * 16 + sub] = f32x8_to_bf16x8(rot);
+  }
+
+  {
+    const int head_idx = 64 + hw;
+    uint4 raw_u4 = kUsePdl ? ld_cg_u4(qkv_u4 + head_idx * 16 + sub)
+                           : ld_stream_u4(qkv_u4 + head_idx * 16 + sub);
+    if (hw < 8) {
+      float vf[8];
+      bf16x8_to_f32x8(raw_u4, vf);
+      float sq = 0.0f;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) sq = fmaf(vf[k], vf[k], sq);
+      sq += __shfl_xor_sync(sub_mask, sq, 1);
+      sq += __shfl_xor_sync(sub_mask, sq, 2);
+      sq += __shfl_xor_sync(sub_mask, sq, 4);
+      sq += __shfl_xor_sync(sub_mask, sq, 8);
+      const float inv_rms = rsqrtf(sq * 0.0078125f + eps);
+
+#pragma unroll
+      for (int k = 0; k < 8; ++k) vf[k] = (vf[k] * inv_rms) * wk_r[k];
+
+      float rot[8];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        float p = (kRopeDim == 128)
+                      ? __shfl_xor_sync(sub_mask, vf[k], 8)
+                      : __shfl_sync(sub_mask, vf[k], partner_lane);
+        rot[k] = vf[k] * cos_r[k] + p * ssin_r[k];
+      }
+      k_u4[hw * 16 + sub] = f32x8_to_bf16x8(rot);
+    } else {
+      v_u4[(hw - 8) * 16 + sub] = raw_u4;
+    }
+  }
+
+  if constexpr (kUsePdl) {
+    pdl_launch();
+  }
+}
+
+template <bool kUsePdl>
+__global__ __launch_bounds__(128, 6)
+void sink_rescale_receive_gate_sm120_kernel(
+    const __nv_bfloat16* __restrict__ out_ptr,   // [1, valid, 64, 128]
+    const float* __restrict__ lse_ptr,           // [1, 64, valid]
+    const float* __restrict__ sinks_ptr,         // [64]
+    const float* __restrict__ g_ptr,             // [rows, 64]
+    const int64_t* __restrict__ perm_ptr,        // [rows]
+    __nv_bfloat16* __restrict__ y_ptr,           // [rows, 8192]
+    int64_t valid,
+    float lse_mult,
+    int64_t out_stride_s_u4,
+    int64_t out_stride_h_u4,
+    int64_t lse_stride_h,
+    int64_t lse_stride_s) {
+  const int64_t t = static_cast<int64_t>(blockIdx.x);
+  const int grp = static_cast<int>(blockIdx.y);  // 0..7
+  const int tid = static_cast<int>(threadIdx.x);
+  const int h_in_grp = tid >> 4;                 // 0..7
+  const int d_u4 = tid & 15;                     // 0..15
+  const int h = grp * 8 + h_in_grp;              // 0..63
+
+  const int64_t src = __ldg(perm_ptr + t);
+  const float gv = __ldg(g_ptr + t * 64LL + h);
+  const float gate = sigmoid_exact(gv);
+  const float sink_v = __ldg(sinks_ptr + h);
+
+  if constexpr (kUsePdl) {
+    pdl_wait();
+  }
+
+  uint4* yg = reinterpret_cast<uint4*>(y_ptr) + (t * 64LL + h) * 16LL + d_u4;
+  uint4 out_u4;
+  if (src >= valid) {
+    out_u4 = make_uint4(0, 0, 0, 0);
+  } else {
+    const uint4* og = reinterpret_cast<const uint4*>(out_ptr) +
+                      src * out_stride_s_u4 + h * out_stride_h_u4 + d_u4;
+    uint4 ov = kUsePdl ? ld_cg_u4(og) : __ldg(og);
+    const float* lp = lse_ptr + h * lse_stride_h + src * lse_stride_s;
+    const float lse_v = (kUsePdl ? ld_cg_f32(lp) : __ldg(lp)) * lse_mult;
+    const float w = sigmoid_exact(lse_v - sink_v) * gate;
+
+    float vf[8];
+    bf16x8_to_f32x8(ov, vf);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) vf[k] *= w;
+    out_u4 = f32x8_to_bf16x8(vf);
+  }
+  if constexpr (kUsePdl) st_cg_u4(yg, out_u4);
+  else *yg = out_u4;
+
+  if constexpr (kUsePdl) {
+    pdl_launch();
+  }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1819,6 +2292,224 @@ torch::Tensor receive_gate_sm120(
   return receive_gate_out_sm120(back, g, perm, y, rows, ws, use_pdl);
 }
 
+torch::Tensor mhc_post_mix_inplace_sm120(
+    torch::Tensor s,
+    torch::Tensor out,
+    torch::Tensor h_post,
+    torch::Tensor h_res,
+    bool use_pdl) {
+  TORCH_CHECK(s.is_cuda() && s.is_contiguous() && out.is_contiguous() &&
+              h_post.is_contiguous() && h_res.is_contiguous(),
+              "all inputs to mhc_post_mix_inplace_sm120 must be contiguous CUDA tensors");
+  TORCH_CHECK(s.dim() == 3 && s.size(1) == 4 && s.size(2) == 6144,
+              "s must have shape [T, 4, 6144]");
+
+  const int64_t T = s.size(0);
+  if (T == 0) return s;
+
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const bool pdl = use_pdl && (at::cuda::getCurrentDeviceProperties()->major >= 9);
+
+  auto fn = pdl ? mhc_post_mix_inplace_sm120_kernel<true>
+                : mhc_post_mix_inplace_sm120_kernel<false>;
+  launch_pdl_ex(
+      fn, dim3(static_cast<uint32_t>(T * 3)), dim3(256), stream, pdl,
+      reinterpret_cast<__nv_bfloat16*>(s.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(h_post.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(h_res.data_ptr<at::BFloat16>()));
+  return s;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rms_rope_qkv_split_sm120(
+    torch::Tensor qkv,
+    torch::Tensor wq,
+    torch::Tensor wk,
+    torch::Tensor inv_perm,
+    torch::Tensor rope,
+    int64_t m1,
+    int64_t m2,
+    double eps,
+    bool multi,
+    bool use_pdl) {
+  TORCH_CHECK(qkv.is_cuda() && qkv.is_contiguous() && qkv.scalar_type() == torch::kBFloat16,
+              "qkv must be contiguous CUDA bfloat16");
+  TORCH_CHECK(wq.is_cuda() && wq.is_contiguous() && wq.scalar_type() == torch::kFloat &&
+              wk.is_cuda() && wk.is_contiguous() && wk.scalar_type() == torch::kFloat,
+              "wq, wk must be contiguous CUDA float32");
+  TORCH_CHECK(inv_perm.is_cuda() && inv_perm.is_contiguous() && inv_perm.scalar_type() == torch::kLong,
+              "inv_perm must be contiguous CUDA int64");
+  TORCH_CHECK(rope.is_cuda() && rope.is_contiguous() && rope.scalar_type() == torch::kFloat,
+              "rope must be contiguous CUDA float32");
+
+  const int64_t rows = qkv.size(0);
+  auto opts = qkv.options();
+  auto q = torch::empty({rows, 64, 128}, opts);
+  auto k = torch::empty({rows, 8, 128}, opts);
+  auto v = torch::empty({rows, 8, 128}, opts);
+  if (rows == 0) return {q, k, v};
+
+  const int64_t r_dim = rope.size(-1);
+  TORCH_CHECK(r_dim == 128 || r_dim == 96, "rope last dim must be 96 or 128");
+
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const bool pdl = use_pdl && (at::cuda::getCurrentDeviceProperties()->major >= 9);
+  dim3 grid(static_cast<uint32_t>(rows));
+  dim3 block(256);
+
+  const auto* qkv_p = reinterpret_cast<const __nv_bfloat16*>(qkv.data_ptr<at::BFloat16>());
+  const float* wq_p = wq.data_ptr<float>();
+  const float* wk_p = wk.data_ptr<float>();
+  const int64_t* inv_p = inv_perm.data_ptr<int64_t>();
+  const float* rope_p = rope.data_ptr<float>();
+  auto* qp = reinterpret_cast<__nv_bfloat16*>(q.data_ptr<at::BFloat16>());
+  auto* kp = reinterpret_cast<__nv_bfloat16*>(k.data_ptr<at::BFloat16>());
+  auto* vp = reinterpret_cast<__nv_bfloat16*>(v.data_ptr<at::BFloat16>());
+  const float eps_f = static_cast<float>(eps);
+
+#define DISPATCH_SPLIT(MULTI_B, RDIM, PDL_B)                                                \
+  launch_pdl_ex(rms_rope_qkv_split_sm120_kernel<MULTI_B, RDIM, PDL_B>,                      \
+                grid, block, stream, PDL_B,                                                 \
+                qkv_p, wq_p, wk_p, inv_p, rope_p, qp, kp, vp, rows, m1, m2, eps_f)
+
+  if (multi) {
+    if (r_dim == 128) {
+      if (pdl) DISPATCH_SPLIT(true, 128, true); else DISPATCH_SPLIT(true, 128, false);
+    } else {
+      if (pdl) DISPATCH_SPLIT(true, 96, true); else DISPATCH_SPLIT(true, 96, false);
+    }
+  } else {
+    if (r_dim == 128) {
+      if (pdl) DISPATCH_SPLIT(false, 128, true); else DISPATCH_SPLIT(false, 128, false);
+    } else {
+      if (pdl) DISPATCH_SPLIT(false, 96, true); else DISPATCH_SPLIT(false, 96, false);
+    }
+  }
+#undef DISPATCH_SPLIT
+  return {q, k, v};
+}
+
+void rms_rope_qkv_scatter_sm120(
+    torch::Tensor qkv_chunk,
+    torch::Tensor wq,
+    torch::Tensor wk,
+    torch::Tensor perm,
+    torch::Tensor rope,
+    torch::Tensor q_out,
+    torch::Tensor k_out,
+    torch::Tensor v_out,
+    int64_t row_offset,
+    int64_t m1,
+    int64_t m2,
+    double eps,
+    bool multi,
+    bool use_pdl) {
+  TORCH_CHECK(qkv_chunk.is_cuda() && qkv_chunk.is_contiguous() && qkv_chunk.scalar_type() == torch::kBFloat16,
+              "qkv_chunk must be contiguous CUDA bfloat16");
+  TORCH_CHECK(wq.is_cuda() && wq.is_contiguous() && wq.scalar_type() == torch::kFloat &&
+              wk.is_cuda() && wk.is_contiguous() && wk.scalar_type() == torch::kFloat,
+              "wq, wk must be contiguous CUDA float32");
+  TORCH_CHECK(perm.is_cuda() && perm.is_contiguous() && perm.scalar_type() == torch::kLong,
+              "perm must be contiguous CUDA int64");
+  TORCH_CHECK(rope.is_cuda() && rope.is_contiguous() && rope.scalar_type() == torch::kFloat,
+              "rope must be contiguous CUDA float32");
+  TORCH_CHECK(q_out.is_cuda() && q_out.is_contiguous() && q_out.scalar_type() == torch::kBFloat16 &&
+              k_out.is_cuda() && k_out.is_contiguous() && k_out.scalar_type() == torch::kBFloat16 &&
+              v_out.is_cuda() && v_out.is_contiguous() && v_out.scalar_type() == torch::kBFloat16,
+              "q_out, k_out, v_out must be contiguous CUDA bfloat16");
+
+  const int64_t chunk_rows = qkv_chunk.size(0);
+  if (chunk_rows == 0) return;
+
+  const int64_t r_dim = rope.size(-1);
+  TORCH_CHECK(r_dim == 128 || r_dim == 96, "rope last dim must be 96 or 128");
+
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const bool pdl = use_pdl && (at::cuda::getCurrentDeviceProperties()->major >= 9);
+  dim3 grid(static_cast<uint32_t>(chunk_rows));
+  dim3 block(256);
+
+  const auto* qkv_p = reinterpret_cast<const __nv_bfloat16*>(qkv_chunk.data_ptr<at::BFloat16>());
+  const float* wq_p = wq.data_ptr<float>();
+  const float* wk_p = wk.data_ptr<float>();
+  const int64_t* perm_p = perm.data_ptr<int64_t>();
+  const float* rope_p = rope.data_ptr<float>();
+  auto* qp = reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr<at::BFloat16>());
+  auto* kp = reinterpret_cast<__nv_bfloat16*>(k_out.data_ptr<at::BFloat16>());
+  auto* vp = reinterpret_cast<__nv_bfloat16*>(v_out.data_ptr<at::BFloat16>());
+  const float eps_f = static_cast<float>(eps);
+
+#define DISPATCH_SCATTER(MULTI_B, RDIM, PDL_B)                                              \
+  launch_pdl_ex(rms_rope_qkv_scatter_sm120_kernel<MULTI_B, RDIM, PDL_B>,                    \
+                grid, block, stream, PDL_B,                                                 \
+                qkv_p, wq_p, wk_p, perm_p, rope_p, qp, kp, vp, row_offset, m1, m2, eps_f)
+
+  if (multi) {
+    if (r_dim == 128) {
+      if (pdl) DISPATCH_SCATTER(true, 128, true); else DISPATCH_SCATTER(true, 128, false);
+    } else {
+      if (pdl) DISPATCH_SCATTER(true, 96, true); else DISPATCH_SCATTER(true, 96, false);
+    }
+  } else {
+    if (r_dim == 128) {
+      if (pdl) DISPATCH_SCATTER(false, 128, true); else DISPATCH_SCATTER(false, 128, false);
+    } else {
+      if (pdl) DISPATCH_SCATTER(false, 96, true); else DISPATCH_SCATTER(false, 96, false);
+    }
+  }
+#undef DISPATCH_SCATTER
+}
+
+torch::Tensor sink_rescale_receive_gate_sm120(
+    torch::Tensor out,
+    torch::Tensor lse,
+    torch::Tensor sinks,
+    torch::Tensor g,
+    torch::Tensor perm,
+    int64_t rows,
+    int64_t valid,
+    double lse_mult,
+    bool use_pdl) {
+  TORCH_CHECK(out.is_cuda() && lse.is_cuda() && sinks.is_cuda() && sinks.is_contiguous(),
+              "sink_rescale_receive_gate_sm120 expects CUDA tensors and contiguous sinks");
+  TORCH_CHECK(g.is_cuda() && g.is_contiguous() && g.scalar_type() == torch::kFloat &&
+              perm.is_cuda() && perm.is_contiguous() && perm.scalar_type() == torch::kLong,
+              "g must be contiguous float32 and perm contiguous int64");
+  TORCH_CHECK(out.scalar_type() == torch::kBFloat16 &&
+              lse.scalar_type() == torch::kFloat &&
+              sinks.scalar_type() == torch::kFloat,
+              "sink_rescale_receive_gate_sm120 expects bf16 out and float32 lse/sinks");
+  TORCH_CHECK(out.dim() == 4 && out.size(2) == 64 && out.size(3) == 128 && out.stride(3) == 1 &&
+              (out.stride(1) % 8 == 0) && (out.stride(2) % 8 == 0),
+              "sink_rescale_receive_gate_sm120 expects [1, valid, 64, 128] with 8-element aligned strides");
+
+  auto y = torch::empty({rows, 8192}, out.options());
+  if (rows == 0) return y;
+
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const bool pdl = use_pdl && (at::cuda::getCurrentDeviceProperties()->major >= 9);
+  dim3 grid(static_cast<uint32_t>(rows), 8);
+  dim3 block(128);
+
+  auto fn = pdl ? sink_rescale_receive_gate_sm120_kernel<true>
+                : sink_rescale_receive_gate_sm120_kernel<false>;
+  launch_pdl_ex(
+      fn, grid, block, stream, pdl,
+      reinterpret_cast<const __nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+      lse.data_ptr<float>(),
+      sinks.data_ptr<float>(),
+      g.data_ptr<float>(),
+      perm.data_ptr<int64_t>(),
+      reinterpret_cast<__nv_bfloat16*>(y.data_ptr<at::BFloat16>()),
+      valid,
+      static_cast<float>(lse_mult),
+      out.stride(1) / 8,
+      out.stride(2) / 8,
+      lse.stride(1),
+      lse.stride(2));
+  return y;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mhc_gates_sinkhorn_sm120", &mhc_gates_sinkhorn_sm120,
         "SM120 Warp-Cooperative Register-Resident Softmax + 20-Iter Sinkhorn + Gates");
@@ -1828,6 +2519,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "SM120 PDL 3-Stage Fused HyperConnection.pre (Split-K 3-Slice TC + 20-Iter Sinkhorn + Pre-Mix)");
   m.def("mhc_post_mix_sm120", &mhc_post_mix_sm120,
         "SM120 Double-Sided PDL 128-bit uint4 HyperConnection Post-Mix");
+  m.def("mhc_post_mix_inplace_sm120", &mhc_post_mix_inplace_sm120,
+        "SM120 Double-Sided PDL 128-bit uint4 In-Place HyperConnection Post-Mix");
   m.def("attn_prenorm_only_sm120", &attn_prenorm_only_sm120,
         "SM120 PDL 1-Pass Register-Resident RMSNorm(6144)");
   m.def("attn_linear_g_only_sm120", &attn_linear_g_only_sm120,
@@ -1838,8 +2531,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "SM120 100%-Active-Lane Register-Shuffle QK RMSNorm + RoPE + Ulysses Send Pack into preallocated buffer");
   m.def("rms_rope_pack_sm120", &rms_rope_pack_sm120,
         "SM120 100%-Active-Lane Register-Shuffle QK RMSNorm + RoPE + Ulysses Send Pack");
+  m.def("rms_rope_qkv_split_sm120", &rms_rope_qkv_split_sm120,
+        "SM120 1-GPU Contiguous BSHD QK RMSNorm + RoPE + Split Q/K/V");
+  m.def("rms_rope_qkv_scatter_sm120", &rms_rope_qkv_scatter_sm120,
+        "SM120 1-GPU Chunked Scatter Contiguous BSHD QK RMSNorm + RoPE + Split Q/K/V");
   m.def("sink_rescale_sm120", &sink_rescale_sm120,
         "SM120 PDL Strided Zero-Copy LSE Sink Rescale & Padding Zero-Fill");
+  m.def("sink_rescale_receive_gate_sm120", &sink_rescale_receive_gate_sm120,
+        "SM120 1-GPU Fused Strided LSE Sink Rescale + Unpermute + Exact Sigmoid Output Gate");
   m.def("receive_gate_out_sm120", &receive_gate_out_sm120,
         "SM120 PDL Ulysses Unpermute + Exact Sigmoid Output Gate into preallocated buffer");
   m.def("receive_gate_sm120", &receive_gate_sm120,

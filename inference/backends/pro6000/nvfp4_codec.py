@@ -4,11 +4,16 @@ and zero-copy `safetensors` byte-slice inspector for `DAGroup-PKU/RBA-MAGI-2-NVF
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
 from dataclasses import dataclass
+import errno
 import json
+import os
 from pathlib import Path
 import struct
-from typing import Optional
+import threading
+from typing import Any, Optional
 
 import torch
 import triton
@@ -16,6 +21,71 @@ import triton.language as tl
 
 GiB = 1024**3
 EXPERT_PACKED_BYTES = 243 * GiB  # 36 MoE layers * 6.75 GiB/layer
+
+_FD_CACHE: dict[str, int] = {}
+_FD_LOCK = threading.Lock()
+
+
+def _load_libc_pread():
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, "pread64", None) or getattr(libc, "pread", None)
+        if fn is None:
+            return None
+        fn.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64)
+        fn.restype = ctypes.c_ssize_t
+        return fn
+    except Exception:
+        return None
+
+
+_LIBC_PREAD = _load_libc_pread()
+
+
+def get_cached_fd(path: Path | str) -> int:
+    """Return a cached read-only OS file descriptor for `path` (avoids per-part open/close RPCs on WekaFS/NVMe)."""
+    key = os.fspath(path)
+    fd = _FD_CACHE.get(key)
+    if fd is not None:
+        return fd
+    with _FD_LOCK:
+        fd = _FD_CACHE.get(key)
+        if fd is None:
+            fd = os.open(key, os.O_RDONLY)
+            _FD_CACHE[key] = fd
+        return fd
+
+
+def close_cached_fds() -> None:
+    """Close all cached read-only file descriptors."""
+    with _FD_LOCK:
+        fds = list(_FD_CACHE.values())
+        _FD_CACHE.clear()
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _pread_all(fd: int, dst_ptr: int, n_bytes: int, file_offset: int) -> None:
+    """Zero-copy GIL-releasing `pread64`/`pread` straight into `dst_ptr`."""
+    assert _LIBC_PREAD is not None
+    ptr = dst_ptr
+    off = file_offset
+    rem = n_bytes
+    while rem > 0:
+        n = int(_LIBC_PREAD(fd, ptr, rem, off))
+        if n < 0:
+            err = ctypes.get_errno()
+            if err == errno.EINTR:
+                continue
+            raise OSError(err, os.strerror(err))
+        if n == 0:
+            raise IOError(f"Short pread on fd={fd} at offset={off}: {rem} bytes remaining")
+        ptr += n
+        off += n
+        rem -= n
 
 
 @dataclass(frozen=True)
@@ -47,14 +117,82 @@ def parse_safetensors_slices(path: Path) -> dict[str, SafetensorsByteSlice]:
 
 
 def read_slice_into_pinned(sl: SafetensorsByteSlice, dst_pinned_u8: torch.Tensor) -> None:
-    """Zero-allocation direct NVMe read straight into a pre-allocated `pin_memory=True` `uint8` tensor."""
+    """Zero-allocation direct NVMe/WekaFS read straight into a pre-allocated `pin_memory=True` `uint8` tensor."""
     flat = dst_pinned_u8.view(-1)
     assert flat.numel() == sl.byte_length, f"Slice byte length {sl.byte_length} != buffer {flat.numel()}"
+    if _LIBC_PREAD is not None and flat.is_contiguous():
+        fd = get_cached_fd(sl.path)
+        _pread_all(fd, flat.data_ptr(), sl.byte_length, sl.byte_offset)
+        return
     with open(sl.path, "rb") as f:
         f.seek(sl.byte_offset)
         n_read = f.readinto(flat.numpy())
         if n_read != sl.byte_length:
             raise IOError(f"Short NVMe read on {sl.path}: expected {sl.byte_length} bytes, got {n_read}")
+
+
+def read_part_into_pinned_mt(
+    tiles_entry: Any,
+    dst_pairs: Any,
+    pool: Optional[ThreadPoolExecutor],
+    *,
+    chunk_bytes: int = 16 * 1024 * 1024,
+    num_workers: int = 8,
+) -> None:
+    """Multi-threaded zero-copy persistent-FD `pread` of a full MoE part (4 tensors = 864 MiB) into pinned host buffers."""
+    if _LIBC_PREAD is None or pool is None or num_workers <= 1:
+        for pair_sl, pair_dst in zip(tiles_entry, dst_pairs):
+            for sl_meta, dst_t in zip(pair_sl, pair_dst):
+                read_slice_into_pinned(sl_meta, dst_t)
+        return
+
+    tasks: list[tuple[int, int, int, int]] = []
+    for pair_sl, pair_dst in zip(tiles_entry, dst_pairs):
+        for sl_meta, dst_t in zip(pair_sl, pair_dst):
+            n_bytes = sl_meta.byte_length
+            assert dst_t.numel() == n_bytes and dst_t.is_contiguous(), (
+                f"Buffer mismatch: numel={dst_t.numel()} vs {n_bytes}, contiguous={dst_t.is_contiguous()}"
+            )
+            fd = get_cached_fd(sl_meta.path)
+            base_ptr = dst_t.data_ptr()
+            base_off = sl_meta.byte_offset
+            pos = 0
+            while pos < n_bytes:
+                sz = min(chunk_bytes, n_bytes - pos)
+                tasks.append((fd, base_ptr + pos, sz, base_off + pos))
+                pos += sz
+
+    n_tasks = len(tasks)
+    if n_tasks == 0:
+        return
+    if n_tasks == 1:
+        _pread_all(*tasks[0])
+        return
+
+    idx_box = [0]
+    idx_lock = threading.Lock()
+
+    def _worker() -> None:
+        while True:
+            with idx_lock:
+                i = idx_box[0]
+                if i >= n_tasks:
+                    return
+                idx_box[0] = i + 1
+            fd, ptr, sz, off = tasks[i]
+            _pread_all(fd, ptr, sz, off)
+
+    n_w = min(num_workers, n_tasks)
+    futs = [pool.submit(_worker) for _ in range(n_w)]
+    first_err: Optional[BaseException] = None
+    for fut in futs:
+        try:
+            fut.result()
+        except BaseException as exc:
+            if first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
 
 
 def unswizzle_scales_to_linear_fp8(sc_u8: torch.Tensor, n_rows: int, k_dim: int) -> torch.Tensor:

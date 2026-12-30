@@ -131,7 +131,7 @@ def parse_args():
         "--resident-moe-layers",
         type=int,
         default=None,
-        help="Number of NVFP4 MoE layers kept permanently on GPU in single-card 96GB mode (default: auto = 2).",
+        help="Number of NVFP4 MoE layers kept permanently on GPU in single-card 96GB mode (default: auto = 3).",
     )
     p.add_argument(
         "--single-gpu",

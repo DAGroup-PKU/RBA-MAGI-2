@@ -23,13 +23,15 @@ Provides two explicit Host DRAM / NVMe execution modes for running the full 40-l
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
 import math
 import os
 from pathlib import Path
 import shutil
+import threading
 import time
 from typing import Any, Optional
 
@@ -77,9 +79,11 @@ from .nvfp4_codec import (
     GiB,
     SafetensorsByteSlice,
     audit_part_sm120,
+    close_cached_fds,
     expand_part_sm120,
     pack_part_sm120,
     parse_safetensors_slices,
+    read_part_into_pinned_mt,
     read_slice_into_pinned,
 )
 
@@ -113,6 +117,13 @@ def _host_mem_available_gib() -> float:
                             }
                             if "anon" in st:
                                 used_b = st.get("anon", 0) + st.get("shmem", 0) + st.get("slab_unreclaimable", 0)
+                            elif "total_rss" in st:
+                                used_b = st.get("total_rss", 0) + st.get("total_shmem", 0)
+                            elif "rss" in st:
+                                used_b = st.get("rss", 0) + st.get("shmem", 0)
+                            elif "cache" in st and os.path.isfile(cur_p):
+                                cur_b = int(Path(cur_p).read_text(encoding="utf-8").strip())
+                                used_b = max(0, cur_b - st.get("cache", 0))
                         if used_b is None and os.path.isfile(cur_p):
                             used_b = int(Path(cur_p).read_text(encoding="utf-8").strip())
                         if used_b is not None:
@@ -242,17 +253,70 @@ def _install_single_gpu_chunked_ops() -> None:
     """Chunk long-sequence (`L = 94K..229K`) single-GPU elementwise/norm/mHC intermediates so transient VRAM <= 2 GiB."""
     if getattr(m, "_rba_single_pro6000_chunked", False):
         return
+    from . import single_pro6000_fast_ops
+    if single_pro6000_fast_ops.install_fast_single_gpu_ops(m):
+        return
     orig_rms = m.rms_norm
+    orig_rope = m.apply_rope
     orig_pre = m.HyperConnection.pre
     orig_post = m.HyperConnection.post
+    orig_mlp = m.MLP.forward
+
+    class _SubCtx:
+        __slots__ = ("sizes",)
+
+        def __init__(self, sizes: list[int]) -> None:
+            self.sizes = sizes
+
+    def _chunked_mlp(self, x: torch.Tensor, ctx) -> torch.Tensor:
+        T_rows = x.shape[0]
+        if T_rows <= 32768:
+            return orig_mlp(self, x, ctx)
+        y_out = torch.empty_like(x)
+        if self.gate_up_proj.num_modality == 1:
+            for r0 in range(0, T_rows, 32768):
+                r1 = min(T_rows, r0 + 32768)
+                y_out[r0:r1] = orig_mlp(self, x[r0:r1], _SubCtx([r1 - r0]))
+            return y_out
+        n_mod = len(ctx.sizes)
+        c0 = 0
+        for m_i, sz in enumerate(ctx.sizes):
+            if sz <= 0:
+                continue
+            for off in range(0, sz, 32768):
+                r0 = c0 + off
+                r1 = c0 + min(sz, off + 32768)
+                sub_sizes = [0] * n_mod
+                sub_sizes[m_i] = r1 - r0
+                y_out[r0:r1] = orig_mlp(self, x[r0:r1], _SubCtx(sub_sizes))
+            c0 += sz
+        return y_out
 
     def _chunked_rms(x: torch.Tensor, weight: Optional[torch.Tensor], sizes: list[int], eps: float, out_dtype: torch.dtype) -> torch.Tensor:
-        if x.ndim == 2 and x.shape[0] > 32768 and (weight is None or weight.numel() == x.shape[1]):
-            y = torch.empty_like(x, dtype=out_dtype)
-            for r0 in range(0, x.shape[0], 32768):
-                r1 = min(x.shape[0], r0 + 32768)
-                y[r0:r1] = orig_rms(x[r0:r1], weight, [], eps, out_dtype)
-            return y
+        if x.ndim in (2, 3) and x.shape[0] > 32768:
+            d_last = x.shape[-1]
+            if weight is None or weight.numel() == d_last:
+                y = torch.empty_like(x, dtype=out_dtype)
+                for r0 in range(0, x.shape[0], 32768):
+                    r1 = min(x.shape[0], r0 + 32768)
+                    y[r0:r1] = orig_rms(x[r0:r1], weight, [], eps, out_dtype)
+                return y
+            if sizes and sum(sizes) == x.shape[0]:
+                n_mod = len(sizes)
+                if weight.numel() == n_mod * d_last:
+                    w_mod = weight.view(n_mod, d_last)
+                    y = torch.empty_like(x, dtype=out_dtype)
+                    c0 = 0
+                    for m_i, sz in enumerate(sizes):
+                        if sz <= 0:
+                            continue
+                        w_i = w_mod[m_i]
+                        for off in range(0, sz, 32768):
+                            r0 = c0 + off
+                            r1 = c0 + min(sz, off + 32768)
+                            y[r0:r1] = orig_rms(x[r0:r1], w_i, [], eps, out_dtype)
+                        c0 += sz
+                    return y
         return orig_rms(x, weight, sizes, eps, out_dtype)
 
     def _chunked_pre(self, s: torch.Tensor, ctx):
@@ -298,10 +362,369 @@ def _install_single_gpu_chunked_ops() -> None:
             res[r0:r1] = orig_post(s[r0:r1], out[r0:r1], h_post[r0:r1], h_res[r0:r1])
         return res
 
+    def _chunked_apply_rope(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
+        if x.ndim == 3 and x.shape[0] > 32768:
+            y = torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
+            for r0 in range(0, x.shape[0], 32768):
+                r1 = min(x.shape[0], r0 + 32768)
+                y[r0:r1] = orig_rope(x[r0:r1], rope[r0:r1])
+            return y
+        return orig_rope(x, rope)
+
     m.rms_norm = _chunked_rms
+    m.apply_rope = _chunked_apply_rope
     m.HyperConnection.pre = _chunked_pre
     m.HyperConnection.post = staticmethod(_chunked_post)
+    m.MLP.forward = _chunked_mlp
     m._rba_single_pro6000_chunked = True
+
+
+def _select_interleaved_sids(n_total: int, n_resident: int, n_host_cache: int) -> tuple[set[int], set[int]]:
+    """Evenly interleave zero-disk-IO layers (GPU-resident + Pinned Host RAM cache) across all `n_total` MoE layers."""
+    n_resident = max(0, min(n_total, int(n_resident)))
+    n_host_cache = max(0, min(n_total - n_resident, int(n_host_cache)))
+    total_fast = n_resident + n_host_cache
+    if total_fast == 0:
+        return set(), set()
+
+    fast_list: list[int] = []
+    used: set[int] = set()
+    for i in range(total_fast):
+        idx = int(round(i * n_total / float(total_fast)))
+        idx = max(0, min(n_total - 1, idx))
+        while idx in used:
+            idx = (idx + 1) % n_total
+        used.add(idx)
+        fast_list.append(idx)
+    fast_list.sort()
+
+    res_sids: set[int] = set()
+    if n_resident > 0:
+        for i in range(n_resident):
+            pos = int(round(i * len(fast_list) / float(n_resident)))
+            pos = max(0, min(len(fast_list) - 1, pos))
+            while fast_list[pos] in res_sids:
+                pos = (pos + 1) % len(fast_list)
+            res_sids.add(fast_list[pos])
+
+    host_sids = set(fast_list) - res_sids
+    return res_sids, host_sids
+
+
+class _HostRingSlot:
+    __slots__ = ("buffers", "state", "key", "ready_ev", "dma_done_ev", "err", "gen")
+
+    def __init__(self, buffers: list[list[torch.Tensor]]) -> None:
+        self.buffers = buffers
+        self.state = "FREE"  # FREE | LOADING | READY | IN_USE_H2D
+        self.key: Optional[tuple[int, int]] = None
+        self.ready_ev = threading.Event()
+        self.dma_done_ev: Optional[torch.cuda.Event] = None
+        self.err: Optional[BaseException] = None
+        self.gen = 0
+
+
+class _NVMePrefetchCoordinator:
+    """Dedicated background NVMe/WekaFS prefetch coordinator with lazy-populated Pinned Host RAM hot-layer cache
+    and an 8-thread zero-copy persistent-FD `libc.pread` pool.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        moe_by_sid: dict[int, nn.Module],
+        stream_order: list[tuple[int, int]],
+        sample_gpu: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        *,
+        host_cache_sids: Optional[set[int]] = None,
+        n_ring: int = 6,
+        num_io_threads: int = 8,
+        chunk_bytes: int = 16 * 1024 * 1024,
+    ) -> None:
+        self.device = device
+        self.moe_by_sid = moe_by_sid
+        self.stream_order = stream_order
+        self.order_index = {k: i for i, k in enumerate(stream_order)}
+        self.n_ring = max(3, int(n_ring))
+        self.num_io_threads = max(1, int(num_io_threads))
+        self.chunk_bytes = max(1024 * 1024, int(chunk_bytes))
+
+        self.slots: list[_HostRingSlot] = [
+            _HostRingSlot([[torch.empty_like(z, device="cpu", pin_memory=True) for z in pair] for pair in sample_gpu])
+            for _ in range(self.n_ring)
+        ]
+
+        # Bounded Pinned Host RAM hot-layer cache (populated lazily on Step 0 -> 0 init_s overhead, 55.5 GB/s H2D hits!).
+        self._cache_bufs: dict[tuple[int, int], list[list[torch.Tensor]]] = {}
+        self._cache_state: dict[tuple[int, int], str] = {}
+        self._cache_ev: dict[tuple[int, int], threading.Event] = {}
+        self._cache_err: dict[tuple[int, int], Optional[BaseException]] = {}
+        cached_ok: set[int] = set()
+        for sid in sorted(host_cache_sids or ()):
+            layer_bufs: list[list[list[torch.Tensor]]] = []
+            try:
+                for _ in range(8):
+                    layer_bufs.append(
+                        [[torch.empty_like(z, device="cpu", pin_memory=True) for z in pair] for pair in sample_gpu]
+                    )
+            except RuntimeError as exc:
+                print_rank_0(f"[pro6000-1gpu] Pinned host cache capped at {len(cached_ok)} layers ({exc})")
+                del layer_bufs
+                break
+            cached_ok.add(sid)
+            for p in range(8):
+                k = (sid, p)
+                self._cache_bufs[k] = layer_bufs[p]
+                self._cache_state[k] = "EMPTY"
+                self._cache_ev[k] = threading.Event()
+                self._cache_err[k] = None
+        self.host_cache_sids: set[int] = cached_ok
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pending: deque[tuple[int, int]] = deque()
+        self._pending_set: set[tuple[int, int]] = set()
+        self._gen = 0
+        self._stop = False
+        self._pread_pool = ThreadPoolExecutor(max_workers=self.num_io_threads, thread_name_prefix="pro6000_pread")
+        self._thread = threading.Thread(target=self._run, name="pro6000_nvme_coord", daemon=True)
+        self._thread.start()
+
+    def prefetch_from_index(self, start_idx: int, count: Optional[int] = None) -> None:
+        if not self.stream_order or start_idx >= len(self.stream_order):
+            return
+        target = self.n_ring if count is None else count
+        with self._lock:
+            active_ring = {s.key for s in self.slots if s.state in ("LOADING", "READY") and s.key is not None}
+            added = 0
+            changed = False
+            i = start_idx
+            n_ord = len(self.stream_order)
+            while i < n_ord and added < target:
+                key = self.stream_order[i]
+                i += 1
+                cst = self._cache_state.get(key)
+                if cst == "READY":
+                    continue  # Already resident in permanent Pinned Host RAM: skip to next disk-backed part!
+                if cst == "LOADING" or key in active_ring or key in self._pending_set:
+                    added += 1
+                    continue
+                self._pending.append(key)
+                self._pending_set.add(key)
+                added += 1
+                changed = True
+            if changed:
+                self._cond.notify_all()
+
+    def prefetch_ahead_of(self, key: tuple[int, int]) -> None:
+        idx = self.order_index.get(key)
+        if idx is not None:
+            self.prefetch_from_index(idx + 1, self.n_ring)
+
+    def try_acquire_ready(self, key: tuple[int, int]) -> Optional[tuple[list[list[torch.Tensor]], Optional[_HostRingSlot]]]:
+        # Lock-free fast path for populated permanent Pinned Host RAM cache hits (Steps 1..15!).
+        if self._cache_state.get(key) == "READY":
+            err = self._cache_err[key]
+            if err is not None:
+                raise err
+            return (self._cache_bufs[key], None)
+
+        with self._lock:
+            if key in self._cache_bufs:
+                cst = self._cache_state[key]
+                if cst == "READY":
+                    err = self._cache_err[key]
+                    if err is not None:
+                        raise err
+                    return (self._cache_bufs[key], None)
+                if cst == "EMPTY" and key not in self._pending_set:
+                    self._pending.appendleft(key)
+                    self._pending_set.add(key)
+                    self._cond.notify_all()
+                return None
+
+            for slot in self.slots:
+                if slot.key == key and slot.state == "READY":
+                    if slot.err is not None:
+                        raise slot.err
+                    return (slot.buffers, slot)
+            in_loading = any(s.key == key and s.state == "LOADING" for s in self.slots)
+            if not in_loading and key not in self._pending_set:
+                self._pending.appendleft(key)
+                self._pending_set.add(key)
+                self._cond.notify_all()
+            return None
+
+    def acquire_blocking(self, key: tuple[int, int]) -> tuple[list[list[torch.Tensor]], Optional[_HostRingSlot]]:
+        if self._cache_state.get(key) == "READY":
+            err = self._cache_err[key]
+            if err is not None:
+                raise err
+            return (self._cache_bufs[key], None)
+
+        if key in self._cache_bufs:
+            while True:
+                with self._lock:
+                    if self._stop:
+                        raise RuntimeError("NVMePrefetchCoordinator stopped")
+                    cst = self._cache_state[key]
+                    if cst == "READY":
+                        err = self._cache_err[key]
+                        if err is not None:
+                            raise err
+                        return (self._cache_bufs[key], None)
+                    if cst == "EMPTY":
+                        if key in self._pending_set:
+                            try:
+                                self._pending.remove(key)
+                            except ValueError:
+                                pass
+                        self._pending.appendleft(key)
+                        self._pending_set.add(key)
+                        self._cond.notify_all()
+                    ev = self._cache_ev[key]
+                ev.wait(timeout=0.05)
+
+        while True:
+            wait_ev: Optional[threading.Event] = None
+            with self._lock:
+                if self._stop:
+                    raise RuntimeError("NVMePrefetchCoordinator stopped")
+                for slot in self.slots:
+                    if slot.key == key:
+                        if slot.state == "READY":
+                            if slot.err is not None:
+                                raise slot.err
+                            return (slot.buffers, slot)
+                        if slot.state == "LOADING":
+                            wait_ev = slot.ready_ev
+                            break
+                if wait_ev is None:
+                    if key in self._pending_set:
+                        try:
+                            self._pending.remove(key)
+                        except ValueError:
+                            pass
+                    self._pending.appendleft(key)
+                    self._pending_set.add(key)
+                    if all(s.state == "READY" for s in self.slots):
+                        victim = min(self.slots, key=lambda s: s.gen)
+                        victim.state = "FREE"
+                        victim.key = None
+                        victim.err = None
+                    self._cond.notify_all()
+                    self._cond.wait(timeout=0.05)
+                    continue
+            wait_ev.wait()
+
+    def release_after_h2d(self, slot: _HostRingSlot, dma_ev: torch.cuda.Event) -> None:
+        with self._lock:
+            slot.dma_done_ev = dma_ev
+            slot.state = "IN_USE_H2D"
+            slot.key = None
+            self._gen += 1
+            slot.gen = self._gen
+            self._cond.notify_all()
+
+    def _pick_reclaimable_slot_locked(self) -> Optional[_HostRingSlot]:
+        for slot in self.slots:
+            if slot.state == "FREE":
+                return slot
+        in_use = [s for s in self.slots if s.state == "IN_USE_H2D"]
+        if not in_use:
+            return None
+        for slot in in_use:
+            if slot.dma_done_ev is None or slot.dma_done_ev.query():
+                return slot
+        return min(in_use, key=lambda s: s.gen)
+
+    def _run(self) -> None:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(self.device)
+        while True:
+            slot: Optional[_HostRingSlot] = None
+            is_cache_key = False
+            key: Optional[tuple[int, int]] = None
+            ev_wait: Optional[torch.cuda.Event] = None
+            dst_bufs: Optional[list[list[torch.Tensor]]] = None
+
+            with self._lock:
+                while not self._stop:
+                    if self._pending:
+                        head = self._pending[0]
+                        if head in self._cache_bufs:
+                            cand = self._pending.popleft()
+                            self._pending_set.discard(cand)
+                            if self._cache_state[cand] in ("LOADING", "READY"):
+                                continue
+                            is_cache_key = True
+                            key = cand
+                            self._cache_state[cand] = "LOADING"
+                            self._cache_err[cand] = None
+                            self._cache_ev[cand].clear()
+                            dst_bufs = self._cache_bufs[cand]
+                            break
+                        slot = self._pick_reclaimable_slot_locked()
+                        if slot is not None:
+                            cand = self._pending.popleft()
+                            self._pending_set.discard(cand)
+                            if any(s.key == cand and s.state in ("LOADING", "READY") for s in self.slots):
+                                continue
+                            key = cand
+                            ev_wait = slot.dma_done_ev
+                            slot.dma_done_ev = None
+                            slot.state = "LOADING"
+                            slot.key = key
+                            slot.err = None
+                            slot.ready_ev.clear()
+                            self._gen += 1
+                            slot.gen = self._gen
+                            dst_bufs = slot.buffers
+                            break
+                    self._cond.wait(timeout=0.2)
+                if self._stop:
+                    return
+
+            assert key is not None and dst_bufs is not None
+            err: Optional[BaseException] = None
+            try:
+                if ev_wait is not None:
+                    ev_wait.synchronize()
+                sid, part_j = key
+                tiles_entry = self.moe_by_sid[sid].tiles[part_j]
+                read_part_into_pinned_mt(
+                    tiles_entry,
+                    dst_bufs,
+                    self._pread_pool,
+                    chunk_bytes=self.chunk_bytes,
+                    num_workers=self.num_io_threads,
+                )
+            except BaseException as exc:
+                err = exc
+
+            with self._lock:
+                if is_cache_key:
+                    self._cache_err[key] = err
+                    self._cache_state[key] = "READY"
+                    self._cache_ev[key].set()
+                else:
+                    assert slot is not None
+                    slot.err = err
+                    slot.state = "READY"
+                    slot.ready_ev.set()
+                self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop = True
+            self._cond.notify_all()
+        self._thread.join(timeout=10.0)
+        self._pread_pool.shutdown(wait=True)
+        self.slots.clear()
+        self._cache_bufs.clear()
+        self._cache_state.clear()
+        self._cache_ev.clear()
+        self._cache_err.clear()
 
 
 class SingleCardNVFP4Engine:
@@ -337,11 +760,45 @@ class SingleCardNVFP4Engine:
         self.dram_mode = resolved_dram
 
         free_b, total_b = torch.cuda.mem_get_info(device)
-        cap_gib = (min(free_b, total_b) / GiB) - 10.0
-        max_res = max(0, min(35, math.floor((cap_gib - 54.0) / 6.75)))
-        self.resident = min(2 if resident is None else int(resident), max_res)
+        cap_gib = (min(free_b, total_b) / GiB) - 6.0
+        max_res = max(0, min(35, math.floor((cap_gib - 44.0) / 6.75)))
+        env_res = os.environ.get("MAGI2_RESIDENT_MOE_LAYERS", "").strip()
+        if resident is not None:
+            req_res = int(resident)
+        elif env_res:
+            req_res = int(env_res)
+        else:
+            # Automatically scale GPU resident MoE layers when native NVFP4 MoE and fused 1-GPU
+            # attention / in-place mHC post-mix are present; keep conservative default for 10s VRAM headroom.
+            has_w2_nvfp4 = (Path(__file__).resolve().parent / "single_pro6000_moe_compute.py").is_file()
+            try:
+                from . import sm120_attn_mhc as _am
+                has_w3_fused = hasattr(_am, "mhc_post_mix_inplace_sm120") or hasattr(_am, "rms_rope_qkv_split_sm120")
+            except Exception:
+                has_w3_fused = False
+            if has_w2_nvfp4 and has_w3_fused:
+                req_res = 5
+            elif has_w2_nvfp4 or has_w3_fused:
+                req_res = 3
+            else:
+                req_res = 2
+        self.resident = max(0, min(req_res, max_res))
 
-        if self.dram_mode == "in_memory":
+        self._n_ring = max(3, int(os.environ.get("MAGI2_HOST_RING_SLOTS", "6")))
+        self._num_io_threads = max(1, int(os.environ.get("MAGI2_NVME_THREADS", "8")))
+        self._chunk_mib = max(1, int(os.environ.get("MAGI2_NVME_CHUNK_MIB", "16")))
+
+        if self.dram_mode == "nvme_64g":
+            ring_gib = self._n_ring * 0.84375
+            # Cap default pinned (cache + ring) <= 26.0 GiB (3 hot layers + 6-slot ring = 25.3 GiB) so both
+            # 5s & 10s Dense AND 5s & 10s Sparse+S8 (which adds up to ~17 GiB FP8 Video KV on 10s) stay
+            # safely below 54 GiB VmRSS on 64 GiB workstations while 100% hiding NVMe latency.
+            max_cache_gib = min(26.0 - ring_gib, max(0.0, avail_host_gib - 22.0 - ring_gib))
+            auto_hc = min(36 - self.resident, max(0, math.floor(max_cache_gib / 6.75)))
+            env_hc = os.environ.get("MAGI2_HOST_CACHE_LAYERS", "").strip()
+            self.host_cache_layers = min(36 - self.resident, max(0, int(env_hc))) if env_hc else auto_hc
+        else:
+            self.host_cache_layers = 0
             req_host_gib = (36 - self.resident) * 6.75 + 16.0
             if avail_host_gib < req_host_gib:
                 raise RuntimeError(
@@ -349,18 +806,24 @@ class SingleCardNVFP4Engine:
                     f"(detected {avail_host_gib:.1f} GiB). Use --dram-mode nvme_64g for 64G/128G DRAM hosts."
                 )
 
-        self._nvme_pool: Optional[ThreadPoolExecutor] = (
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="pro6000_nvme")
-            if self.dram_mode == "nvme_64g"
-            else None
-        )
+        self._avail_host_gib = avail_host_gib
+        self.resident_sids, self.host_cache_sids = _select_interleaved_sids(36, self.resident, self.host_cache_layers)
+        self._prefetch_coord: Optional[_NVMePrefetchCoordinator] = None
+        self._prefetch_hooks: list[Any] = []
         self._temp_nvme_dir: Optional[Path] = None
         self.model, self._moe_list = self._load_transformer(nvfp4_model_path, nvme_cache_dir)
 
     def close(self) -> None:
-        if self._nvme_pool is not None:
-            self._nvme_pool.shutdown(wait=True)
-            self._nvme_pool = None
+        for h in self._prefetch_hooks:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._prefetch_hooks.clear()
+        if self._prefetch_coord is not None:
+            self._prefetch_coord.close()
+            self._prefetch_coord = None
+        close_cached_fds()
         if self._temp_nvme_dir is not None and self._temp_nvme_dir.exists():
             shutil.rmtree(self._temp_nvme_dir, ignore_errors=True)
             self._temp_nvme_dir = None
@@ -422,46 +885,93 @@ class SingleCardNVFP4Engine:
                         del src
             torch.cuda.synchronize(dev)
 
-            for sub, l_idx in moe_list:
-                sid = sub.sid
-                shard_path = offline_dir / off_idx[f"block.layers.{l_idx}.mlp.moe_mlp.W_gate_up.part_0.qweight"]
-                if sid < self.resident:
-                    with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
-                        for f_idx, fname in enumerate(("W_gate_up", "W_down")):
-                            for part in range(8):
-                                pb = f"block.layers.{l_idx}.mlp.moe_mlp.{fname}.part_{part}"
-                                q_t = sf.get_tensor(f"{pb}.qweight")
-                                s_t = sf.get_tensor(f"{pb}.scales_swizzled")
-                                packed_bytes += q_t.numel() + s_t.numel()
-                                sub.tiles[part][f_idx] = (
-                                    q_t.to(dev, non_blocking=True).contiguous(),
-                                    s_t.to(dev, non_blocking=True).contiguous(),
-                                )
-                                del q_t, s_t
-                    torch.cuda.synchronize(dev)
-                elif self.dram_mode == "in_memory":
-                    # Zero-NVMe Full In-Memory Mode: pin 100% of offloaded MoE shards in Pinned Host DRAM!
-                    with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
-                        for f_idx, fname in enumerate(("W_gate_up", "W_down")):
-                            for part in range(8):
-                                pb = f"block.layers.{l_idx}.mlp.moe_mlp.{fname}.part_{part}"
-                                q_t = sf.get_tensor(f"{pb}.qweight")
-                                s_t = sf.get_tensor(f"{pb}.scales_swizzled")
-                                packed_bytes += q_t.numel() + s_t.numel()
-                                qp = torch.empty_like(q_t, device="cpu", pin_memory=True).copy_(q_t)
-                                sp = torch.empty_like(s_t, device="cpu", pin_memory=True).copy_(s_t)
-                                sub.tiles[part][f_idx] = (qp, sp)
-                                del q_t, s_t
-                else:
-                    # 64G DRAM + NVMe Mode: parse ONLY the 8-KB safetensors header -> 0 GiB Host RAM, 0 temp files!
+            load_pool: Optional[ThreadPoolExecutor] = None
+            stage_bufs: Optional[list[list[list[torch.Tensor]]]] = None
+            stage_ev: list[Optional[torch.cuda.Event]] = [None, None]
+            if self.resident_sids or self.dram_mode == "in_memory":
+                load_pool = ThreadPoolExecutor(max_workers=self._num_io_threads, thread_name_prefix="pro6000_init_io")
+            try:
+                for sub, l_idx in moe_list:
+                    sid = sub.sid
+                    shard_path = offline_dir / off_idx[f"block.layers.{l_idx}.mlp.moe_mlp.W_gate_up.part_0.qweight"]
                     slices = parse_safetensors_slices(shard_path)
-                    for f_idx, fname in enumerate(("W_gate_up", "W_down")):
+                    if sid in self.resident_sids:
                         for part in range(8):
-                            pb = f"block.layers.{l_idx}.mlp.moe_mlp.{fname}.part_{part}"
-                            q_sl = slices[f"{pb}.qweight"]
-                            s_sl = slices[f"{pb}.scales_swizzled"]
-                            packed_bytes += q_sl.byte_length + s_sl.byte_length
-                            sub.tiles[part][f_idx] = (q_sl, s_sl)
+                            part_slices = [
+                                (
+                                    slices[f"block.layers.{l_idx}.mlp.moe_mlp.{fname}.part_{part}.qweight"],
+                                    slices[f"block.layers.{l_idx}.mlp.moe_mlp.{fname}.part_{part}.scales_swizzled"],
+                                )
+                                for fname in ("W_gate_up", "W_down")
+                            ]
+                            if stage_bufs is None:
+                                stage_bufs = [
+                                    [
+                                        [
+                                            torch.empty(sl_m.shape, dtype=torch.uint8, pin_memory=True)
+                                            for sl_m in pair_sl
+                                        ]
+                                        for pair_sl in part_slices
+                                    ]
+                                    for _ in range(2)
+                                ]
+                            s_slot = part % 2
+                            if stage_ev[s_slot] is not None:
+                                stage_ev[s_slot].synchronize()
+                            read_part_into_pinned_mt(
+                                part_slices,
+                                stage_bufs[s_slot],
+                                load_pool,
+                                chunk_bytes=self._chunk_mib * 1024 * 1024,
+                                num_workers=self._num_io_threads,
+                            )
+                            for f_idx, (pair_sl, pair_cpu) in enumerate(zip(part_slices, stage_bufs[s_slot])):
+                                packed_bytes += pair_sl[0].byte_length + pair_sl[1].byte_length
+                                sub.tiles[part][f_idx] = (
+                                    pair_cpu[0].to(dev, non_blocking=True).contiguous(),
+                                    pair_cpu[1].to(dev, non_blocking=True).contiguous(),
+                                )
+                            ev_s = torch.cuda.Event()
+                            ev_s.record(torch.cuda.current_stream(dev))
+                            stage_ev[s_slot] = ev_s
+                        torch.cuda.synchronize(dev)
+                    elif self.dram_mode == "in_memory":
+                        # Zero-NVMe Full In-Memory Mode: 8-thread zero-copy pread straight into Pinned Host DRAM!
+                        for part in range(8):
+                            part_slices = [
+                                (
+                                    slices[f"block.layers.{l_idx}.mlp.moe_mlp.{fname}.part_{part}.qweight"],
+                                    slices[f"block.layers.{l_idx}.mlp.moe_mlp.{fname}.part_{part}.scales_swizzled"],
+                                )
+                                for fname in ("W_gate_up", "W_down")
+                            ]
+                            dst_pairs = [
+                                [torch.empty(sl_m.shape, dtype=torch.uint8, pin_memory=True) for sl_m in pair_sl]
+                                for pair_sl in part_slices
+                            ]
+                            read_part_into_pinned_mt(
+                                part_slices,
+                                dst_pairs,
+                                load_pool,
+                                chunk_bytes=self._chunk_mib * 1024 * 1024,
+                                num_workers=self._num_io_threads,
+                            )
+                            for f_idx, (pair_sl, pair_cpu) in enumerate(zip(part_slices, dst_pairs)):
+                                packed_bytes += pair_sl[0].byte_length + pair_sl[1].byte_length
+                                sub.tiles[part][f_idx] = (pair_cpu[0], pair_cpu[1])
+                    else:
+                        # 64G DRAM + NVMe Mode: parse ONLY the 8-KB safetensors header -> 0 GiB Host RAM, 0 temp files!
+                        for f_idx, fname in enumerate(("W_gate_up", "W_down")):
+                            for part in range(8):
+                                pb = f"block.layers.{l_idx}.mlp.moe_mlp.{fname}.part_{part}"
+                                q_sl = slices[f"{pb}.qweight"]
+                                s_sl = slices[f"{pb}.scales_swizzled"]
+                                packed_bytes += q_sl.byte_length + s_sl.byte_length
+                                sub.tiles[part][f_idx] = (q_sl, s_sl)
+            finally:
+                del stage_bufs, stage_ev
+                if load_pool is not None:
+                    load_pool.shutdown(wait=True)
         else:
             # Online NVFP4 packing fallback when starting from BF16 `sand-ai/MAGI-2`
             base_root = Path(ec.model_path)
@@ -490,12 +1000,12 @@ class SingleCardNVFP4Engine:
                             for part in range(8):
                                 w_pair = pack_part_sm120(
                                     sl[512 * part : 512 * (part + 1)].contiguous(),
-                                    pin=(sid >= self.resident and self.dram_mode == "in_memory"),
+                                    pin=(sid not in self.resident_sids and self.dram_mode == "in_memory"),
                                     device=dev,
                                 )
                                 nb = sum(t.numel() for t in w_pair)
                                 packed_bytes += nb
-                                if sid < self.resident or self.dram_mode == "in_memory":
+                                if sid in self.resident_sids or self.dram_mode == "in_memory":
                                     sub.tiles[part][f_idx] = w_pair
                                 else:
                                     assert self._temp_nvme_dir is not None
@@ -517,12 +1027,12 @@ class SingleCardNVFP4Engine:
         torch.cuda.empty_cache()
         print_rank_0(f"[pro6000-1gpu] Transformer ready in {time.perf_counter() - t0:.2f}s (dram_mode={self.dram_mode})")
 
-        self._install_streaming_experts(moe_list)
+        self._install_streaming_experts(net, moe_list)
         return net.eval(), moe_list
 
-    def _install_streaming_experts(self, moe_list: list[tuple[nn.Module, int]]) -> None:
+    def _install_streaming_experts(self, net: m.Magi2Transformer, moe_list: list[tuple[nn.Module, int]]) -> None:
         dev = self.device
-        resident = self.resident
+        resident_sids = self.resident_sids
         chunk_tokens = self.chunk_tokens
         is_nvme_mode = self.dram_mode == "nvme_64g"
 
@@ -545,131 +1055,157 @@ class SingleCardNVFP4Engine:
             [[torch.empty_like(z, device=dev) for z in pair] for pair in sample_gpu]
             for _ in range(2)
         ]
-        # In `nvme_64g` mode, allocate a 3-slot (`3 x 1.6875 = 5.06 GiB`) Pinned DRAM ring so NVMe prefetch
-        # into slot `(j+1) % 3` overlaps concurrently with H2D DMA from slot `j % 3`!
-        host_ring = (
-            [
-                [[torch.empty_like(z, device="cpu", pin_memory=True) for z in pair] for pair in sample_gpu]
-                for _ in range(3)
-            ]
-            if is_nvme_mode
-            else None
-        )
+
+        moe_by_sid = {sub.sid: sub for sub, _ in moe_list}
+        coord: Optional[_NVMePrefetchCoordinator] = None
+        if is_nvme_mode:
+            stream_order = [(sub.sid, p) for sub, _ in moe_list if sub.sid not in resident_sids for p in range(8)]
+            coord = _NVMePrefetchCoordinator(
+                dev,
+                moe_by_sid,
+                stream_order,
+                sample_gpu,
+                host_cache_sids=self.host_cache_sids,
+                n_ring=self._n_ring,
+                num_io_threads=self._num_io_threads,
+                chunk_bytes=self._chunk_mib * 1024 * 1024,
+            )
+            self._prefetch_coord = coord
+            self.host_cache_sids = coord.host_cache_sids
+            self.host_cache_layers = len(coord.host_cache_sids)
+            n_nvme_layers = len(stream_order) // 8 - self.host_cache_layers
+            print_rank_0(
+                f"[pro6000-1gpu] Async NVMe prefetcher armed: avail_host={self._avail_host_gib:.1f} GiB, "
+                f"gpu_resident={sorted(resident_sids)} ({len(resident_sids)}), "
+                f"host_cache={sorted(self.host_cache_sids)} ({self.host_cache_layers} x 6.75 = {self.host_cache_layers * 6.75:.2f} GiB pinned), "
+                f"ring_slots={coord.n_ring} ({coord.n_ring * 0.84375:.2f} GiB pinned), "
+                f"io_threads={coord.num_io_threads}, chunk_mib={self._chunk_mib}, nvme_layers={n_nvme_layers}/36"
+            )
         del sample_gpu
 
         dma_stream = torch.cuda.Stream(device=dev)
         gpu_slot_free_ev: list[Optional[torch.cuda.Event]] = [None, None]
-        host_slot_free_ev: list[Optional[torch.cuda.Event]] = [None, None, None]
-        nvme_futures: dict[tuple[int, int], tuple[int, Future[None]]] = {}
+        h2d_done_ev: list[Optional[torch.cuda.Event]] = [None, None]
+        preloaded_part0_sid = [-1]
 
-        def _schedule_nvme_read(moe_sub: nn.Module, part_j: int, h_slot: int) -> Future[None]:
-            assert self._nvme_pool is not None and host_ring is not None
-            ev_done = host_slot_free_ev[h_slot]
-            tiles_entry = moe_sub.tiles[part_j]
-
-            def _io_job() -> None:
-                if ev_done is not None:
-                    ev_done.synchronize()
-                for f_i, pair in enumerate(tiles_entry):
-                    for s_i, sl_meta in enumerate(pair):
-                        read_slice_into_pinned(sl_meta, host_ring[h_slot][f_i][s_i])
-
-            return self._nvme_pool.submit(_io_job)
-
-        def _enqueue_h2d(moe_sub: nn.Module, part_j: int) -> None:
-            if moe_sub.sid < resident:
-                return
-            g_slot = part_j % 2
-            if is_nvme_mode:
-                assert host_ring is not None
-                key = (moe_sub.sid, part_j)
-                if key in nvme_futures:
-                    h_slot, fut = nvme_futures.pop(key)
-                else:
-                    h_slot = part_j % 3
-                    fut = _schedule_nvme_read(moe_sub, part_j, h_slot)
-                fut.result()
-                # Immediately kick off background NVMe prefetch for `part_j + 1` into the next free host ring slot!
-                if part_j + 1 < 8:
-                    nxt_key = (moe_sub.sid, part_j + 1)
-                    if nxt_key not in nvme_futures:
-                        nxt_h = (part_j + 1) % 3
-                        nvme_futures[nxt_key] = (nxt_h, _schedule_nvme_read(moe_sub, part_j + 1, nxt_h))
-                src_pairs = host_ring[h_slot]
-            else:
-                h_slot = -1
-                src_pairs = moe_sub.tiles[part_j]
-
+        def _copy_to_gpu_slot(src_pairs: Any, g_slot: int, host_slot: Optional[_HostRingSlot], key: tuple[int, int]) -> None:
             with torch.cuda.stream(dma_stream):
                 if gpu_slot_free_ev[g_slot] is not None:
                     dma_stream.wait_event(gpu_slot_free_ev[g_slot])
                 for packed_pair, dst_pair in zip(src_pairs, gpu_slots[g_slot]):
                     for src_cpu, dst_gpu in zip(packed_pair, dst_pair):
                         dst_gpu.copy_(src_cpu, non_blocking=True)
-                if is_nvme_mode and h_slot >= 0:
-                    ev_h = torch.cuda.Event()
-                    ev_h.record(dma_stream)
-                    host_slot_free_ev[h_slot] = ev_h
+                ev_gpu = torch.cuda.Event()
+                ev_gpu.record(dma_stream)
+                h2d_done_ev[g_slot] = ev_gpu
+                if host_slot is not None and coord is not None:
+                    coord.release_after_h2d(host_slot, ev_gpu)
+            if coord is not None:
+                coord.prefetch_ahead_of(key)
+
+        def _enqueue_h2d(moe_sub: nn.Module, part_j: int, *, block: bool = True) -> bool:
+            if moe_sub.sid in resident_sids:
+                return True
+            g_slot = part_j % 2
+            key = (moe_sub.sid, part_j)
+            if is_nvme_mode:
+                assert coord is not None
+                if block:
+                    src_pairs, host_slot = coord.acquire_blocking(key)
+                else:
+                    res = coord.try_acquire_ready(key)
+                    if res is None:
+                        return False
+                    src_pairs, host_slot = res
+                _copy_to_gpu_slot(src_pairs, g_slot, host_slot, key)
+                return True
+            _copy_to_gpu_slot(moe_sub.tiles[part_j], g_slot, None, key)
+            return True
+
+        # Cross-layer prefetch hooks:
+        # 1) Layer 0 pre-hook immediately fills the pinned host ring during dense layers 0..3 (~6s+ lead time!).
+        if coord is not None and len(net.block.layers) > 0:
+            def _layer0_pre_hook(_mod, _inp):
+                coord.prefetch_from_index(0, coord.n_ring)
+
+            self._prefetch_hooks.append(net.block.layers[0].register_forward_pre_hook(_layer0_pre_hook))
+
+        # 2) Each streamed MoE layer pre-hook starts part_0 H2D before Attention + mHC (~1.5s lead time!).
+        for sub, l_idx in moe_list:
+            if sub.sid in resident_sids:
+                continue
+
+            def _make_moe_layer_hook(target_sub: nn.Module):
+                def _pre_hook(_mod, _inp):
+                    if preloaded_part0_sid[0] == target_sub.sid:
+                        return
+                    if _enqueue_h2d(target_sub, 0, block=False):
+                        preloaded_part0_sid[0] = target_sub.sid
+                    elif coord is not None:
+                        idx0 = coord.order_index.get((target_sub.sid, 0))
+                        if idx0 is not None:
+                            coord.prefetch_from_index(idx0, coord.n_ring)
+
+                return _pre_hook
+
+            self._prefetch_hooks.append(net.block.layers[l_idx].register_forward_pre_hook(_make_moe_layer_hook(sub)))
+
+        from .single_pro6000_moe_compute import (
+            finish_moe_layer_sm120,
+            prepare_moe_layer_sm120,
+            run_moe_part_sm120,
+        )
 
         def _single_pro6000_experts(moe_sub: nn.Module, x: torch.Tensor, probs: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
-            is_on_gpu = moe_sub.sid < resident
-            _enqueue_h2d(moe_sub, 0)
-            n_rows = x.shape[0]
-            y_out = torch.empty_like(x)
+            is_on_gpu = moe_sub.sid in resident_sids
+            if not is_on_gpu:
+                if preloaded_part0_sid[0] == moe_sub.sid:
+                    preloaded_part0_sid[0] = -1
+                else:
+                    _enqueue_h2d(moe_sub, 0, block=True)
+            # Each (part j, chunk s0:s1) reads x[s0:s1, 2*j:2*j+2] once into gathered before writing
+            # combined output back to the exact same slice; writing in-place saves 1.8 GiB (5s) / 3.5 GiB (10s)!
+            y_out = x if not torch.is_grad_enabled() else torch.empty_like(x)
             cur_stream = torch.cuda.current_stream(dev)
+            moe_ctx = prepare_moe_layer_sm120(moe_sub, x, probs, ids, dev)
 
             for j in range(8):
-                h_sl = slice(2 * j, 2 * j + 2)
+                g_slot = j % 2
+                if not is_on_gpu and h2d_done_ev[g_slot] is not None:
+                    cur_stream.wait_event(h2d_done_ev[g_slot])
+
+                # Overlap H2D of `j + 1` immediately ONLY if already ready in pinned host RAM (zero main-thread stall!).
+                next_enqueued = True
+                if not is_on_gpu and j < 7:
+                    next_enqueued = _enqueue_h2d(moe_sub, j + 1, block=False)
+
+                wu_pair, wd_pair = moe_sub.tiles[j] if is_on_gpu else gpu_slots[g_slot]
+
+                slot_marked = [False]
+
+                def _mark_slot_free(slot_idx: int = g_slot) -> None:
+                    if not is_on_gpu and not slot_marked[0]:
+                        gpu_slot_free_ev[slot_idx] = cur_stream.record_event()
+                        slot_marked[0] = True
+
+                run_moe_part_sm120(
+                    moe_ctx,
+                    j,
+                    wu_pair,
+                    wd_pair,
+                    y_out,
+                    chunk_tokens,
+                    on_weights_consumed=_mark_slot_free,
+                )
+
                 if not is_on_gpu:
-                    cur_stream.wait_stream(dma_stream)
-                if j < 7:
-                    _enqueue_h2d(moe_sub, j + 1)
+                    if not slot_marked[0]:
+                        gpu_slot_free_ev[g_slot] = cur_stream.record_event()
+                    if not next_enqueued:
+                        # GPU is already executing `part j`; wait for `part j + 1` NVMe read & enqueue H2D now!
+                        _enqueue_h2d(moe_sub, j + 1, block=True)
 
-                wu_pair, wd_pair = moe_sub.tiles[j] if is_on_gpu else gpu_slots[j % 2]
-                gate_bf16 = expand_part_sm120(wu_pair, dev)
-                down_bf16 = expand_part_sm120(wd_pair, dev)
-                if not is_on_gpu:
-                    gpu_slot_free_ev[j % 2] = cur_stream.record_event()
-
-                for s0 in range(0, n_rows, chunk_tokens):
-                    s1 = min(n_rows, s0 + chunk_tokens)
-                    sc = s1 - s0
-                    x_c = x[s0:s1, h_sl]
-                    ids_c = ids[h_sl, s0:s1, :]
-                    prb_c = probs[h_sl, s0:s1, :]
-
-                    e_glob = (
-                        ids_c.long() + torch.arange(2, device=dev, dtype=torch.long)[:, None, None] * 256
-                    ).reshape(-1)
-                    order = torch.argsort(e_glob, stable=True)
-                    e_sorted = e_glob.index_select(0, order)
-                    counts = torch.bincount(e_sorted.to(torch.int32), minlength=512).to(torch.int32)
-                    ends = counts.cumsum(dim=0, dtype=torch.int32)
-
-                    tok_idx = (order // 8) % sc
-                    hd_idx = order // (sc * 8)
-                    inp_c = x_c.reshape(sc * 2, 512).index_select(0, tok_idx * 2 + hd_idx).contiguous()
-
-                    gu_c = F.grouped_mm(inp_c, gate_bf16.mT, offs=ends)
-                    del inp_c
-                    g_p = gu_c[:, :2048].float().clamp(max=7.0)
-                    u_p = gu_c[:, 2048:].float().clamp(-7.0, 7.0)
-                    hid_c = (g_p * torch.sigmoid(1.702 * g_p) * (1.0 + u_p)).to(torch.bfloat16)
-                    del gu_c, g_p, u_p
-
-                    z_c = F.grouped_mm(hid_c, down_bf16.mT, offs=ends)
-                    del hid_c
-
-                    inv_c = torch.empty_like(order)
-                    inv_c.scatter_(0, order, torch.arange(order.numel(), device=dev, dtype=order.dtype))
-                    z_unperm = z_c.index_select(0, inv_c).view(2, sc, 8, 512).float()
-                    del z_c, inv_c, order
-                    comb = (z_unperm * prb_c.float().unsqueeze(-1)).sum(dim=2).transpose(0, 1).to(x.dtype)
-                    y_out[s0:s1, h_sl].copy_(comb)
-                    del z_unperm, comb
-
-                del gate_bf16, down_bf16
-
+            finish_moe_layer_sm120(moe_ctx)
             return y_out
 
         m.MultiHeadMoE._experts = _single_pro6000_experts

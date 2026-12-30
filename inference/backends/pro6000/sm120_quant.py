@@ -111,6 +111,56 @@ def _verify_sm120_cuda_ext(ext: Any, device: torch.device) -> bool:
     if cos_nvfp4 < 0.96:
         return False
 
+    # Verify CuTe 32x4x4 swizzled W_sf direct kernel path is bit-for-bit identical to linear W_sf
+    # and verify build_expert_tile_schedule_sm120 matches expected row/tile offsets!
+    if hasattr(ext, "build_expert_tile_schedule_sm120"):
+        s_gu_sw = (
+            s_gu.view(torch.uint8)
+            .reshape(1, (2 * F_DIM) // 128, 4, 32, (K_DIM // 16) // 4, 4)
+            .permute(0, 1, 4, 3, 2, 5)
+            .reshape(1, 2 * F_DIM * (K_DIM // 16))
+            .contiguous()
+        )
+        s_dn_sw = (
+            s_dn.view(torch.uint8)
+            .reshape(1, K_DIM // 128, 4, 32, (F_DIM // 16) // 4, 4)
+            .permute(0, 1, 4, 3, 2, 5)
+            .reshape(1, K_DIM * (F_DIM // 16))
+            .contiguous()
+        )
+        hid_sw = ext.grouped_nvfp4_gate_up_swiglu7(
+            aq0, asf0, aq1, asf1, ars, q_gu, s_gu_sw, gs_gu, row_off, tile_off, 0, 1, F_DIM, K_DIM, 1, True, True
+        )
+        out_sw = ext.grouped_nvfp4_down(
+            hq0, hsf0, hq1, hsf1, hrs, q_dn, s_dn_sw, gs_dn, row_off, tile_off, 0, 1, K_DIM, F_DIM, 1, True, True
+        )
+        if not (bool(torch.equal(hid_sw, hid)) and bool(torch.equal(out_sw, out))):
+            return False
+
+        t_offs = torch.tensor([0, 65, 65, 193, 257], device=device, dtype=torch.int32)
+        t_ro = torch.empty((6,), device=device, dtype=torch.int32)
+        t_to = torch.empty((6,), device=device, dtype=torch.int32)
+        ext.build_expert_tile_schedule_sm120(t_offs, t_ro, t_to, 64)
+        exp_ro = torch.tensor([0, 0, 65, 65, 193, 257], device=device, dtype=torch.int32)
+        exp_to = torch.tensor([0, 0, 2, 2, 4, 5], device=device, dtype=torch.int32)
+        if not (bool(torch.equal(t_ro, exp_ro)) and bool(torch.equal(t_to, exp_to))):
+            return False
+
+        # Verify fused SwiGLU7 -> direct NVFP4 epilogue + scalar a_row_scale (1/48) matches unfused path!
+        if hasattr(ext, "grouped_nvfp4_gate_up_swiglu7_nvfp4_out"):
+            hid_sc = torch.tensor([1.0 / 48.0], device=device, dtype=torch.float32)
+            fq0, fsf0, fq1, fsf1 = ext.grouped_nvfp4_gate_up_swiglu7_nvfp4_out(
+                aq0, asf0, aq1, asf1, ars, q_gu, s_gu_sw, gs_gu, row_off, tile_off, 0, 1, F_DIM, K_DIM, 1, True, True
+            )
+            out_fused = ext.grouped_nvfp4_down(
+                fq0, fsf0, fq1, fsf1, hid_sc, q_dn, s_dn_sw, gs_dn, row_off, tile_off, 0, 1, K_DIM, F_DIM, 1, True, True
+            )
+            if not bool(torch.isfinite(out_fused).all().item()):
+                return False
+            cos_fused = float(F.cosine_similarity(out_fused.float().flatten(), out.float().flatten(), dim=0).item())
+            if cos_fused < 0.995:
+                return False
+
     # Verify SmoothFused col_scale + AWQ 7-point weighted MSE + 1-slice (`two_slice=False`) native mxf4nvf4 W4A4
     col_sc = torch.linspace(0.5, 2.0, K_DIM, device=device, dtype=torch.float32)
     awq_gu = torch.linspace(0.2, 3.0, K_DIM, device=device, dtype=torch.float32)

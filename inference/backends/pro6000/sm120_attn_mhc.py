@@ -48,13 +48,18 @@ _EXT_TRIED: bool = False
 
 _OK_MHC_PRE: bool = False
 _OK_MHC_POST: bool = False
+_OK_MHC_POST_INPLACE: bool = False
 _OK_ATTN_GATE: bool = False
 _OK_ROPE_PACK: bool = False
+_OK_ROPE_SPLIT: bool = False
+_OK_ROPE_SCATTER: bool = False
 _OK_SINK: bool = False
+_OK_SINK_RECV: bool = False
 _OK_RECV: bool = False
 
 _SM120_ATTN_BACKEND: Optional[str] = None
 _SM120_LSE_MULT: float = 1.0
+_SM120_ATTN_BACKEND_BY_SHAPE: dict[tuple[int, int], tuple[str, float]] = {}
 
 
 def _use_pdl() -> bool:
@@ -94,7 +99,7 @@ def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
 @torch.no_grad()
 def _verify_sm120_ext_once(ext: Any, device: torch.device) -> None:
     """1-ms exact numerical & determinism verification against upstream PyTorch equations."""
-    global _OK_MHC_PRE, _OK_MHC_POST, _OK_ATTN_GATE, _OK_ROPE_PACK, _OK_SINK, _OK_RECV
+    global _OK_MHC_PRE, _OK_MHC_POST, _OK_MHC_POST_INPLACE, _OK_ATTN_GATE, _OK_ROPE_PACK, _OK_ROPE_SPLIT, _OK_ROPE_SCATTER, _OK_SINK, _OK_SINK_RECV, _OK_RECV
 
     g = torch.Generator(device="cpu").manual_seed(20260401)
     T = 37  # Intentionally odd & non-multiple of 16 to verify sub-warp & tile tail safety!
@@ -148,9 +153,13 @@ def _verify_sm120_ext_once(ext: Any, device: torch.device) -> None:
         po1 = ext.mhc_post_mix_sm120(s, br_out, post_ref, res_ref, pdl)
         po2 = ext.mhc_post_mix_sm120(s, br_out, post_ref, res_ref, pdl)
         _OK_MHC_POST = _rel_l2(po1, p_ref) <= 3e-3 and bool(torch.equal(po1, po2))
+        s_ip = s.clone()
+        ext.mhc_post_mix_inplace_sm120(s_ip, br_out, post_ref, res_ref, pdl)
+        _OK_MHC_POST_INPLACE = _rel_l2(s_ip, p_ref) <= 3e-3 and bool(torch.equal(s_ip, po1))
     except Exception:
         _OK_MHC_PRE = False
         _OK_MHC_POST = False
+        _OK_MHC_POST_INPLACE = False
 
     # 2) Verify attn_prenorm_gate_sm120
     try:
@@ -192,6 +201,8 @@ def _verify_sm120_ext_once(ext: Any, device: torch.device) -> None:
         inv_perm = torch.argsort(perm)
 
         rope_ok = True
+        rope_split_ok = True
+        rope_scatter_ok = True
         for r_dim in (128, 96):
             rope = torch.randn((T, r_dim), generator=g, dtype=torch.float32).to(device=device)
             q_s, k_s, v_s = qkv.split([8192, 1024, 1024], dim=1)
@@ -219,11 +230,25 @@ def _verify_sm120_ext_once(ext: Any, device: torch.device) -> None:
             sd2 = ext.rms_rope_pack_sm120(qkv, wq, wk, inv_perm, rope, 8, t0, t1, 1e-6, True, pdl)
             if _rel_l2(sd1, send_ref) > 2e-3 or not bool(torch.equal(sd1, sd2)):
                 rope_ok = False
+            qs1, ks1, vs1 = ext.rms_rope_qkv_split_sm120(qkv, wq, wk, inv_perm, rope, t0, t1, 1e-6, True, pdl)
+            if _rel_l2(qs1, qr) > 2e-3 or _rel_l2(ks1, kr) > 2e-3 or not bool(torch.equal(vs1, vn)):
+                rope_split_ok = False
+            q_sc = torch.empty_like(qs1)
+            k_sc = torch.empty_like(ks1)
+            v_sc = torch.empty_like(vs1)
+            ext.rms_rope_qkv_scatter_sm120(qkv[:19].contiguous(), wq, wk, perm, rope, q_sc, k_sc, v_sc, 0, t0, t1, 1e-6, True, pdl)
+            ext.rms_rope_qkv_scatter_sm120(qkv[19:].contiguous(), wq, wk, perm, rope, q_sc, k_sc, v_sc, 19, t0, t1, 1e-6, True, pdl)
+            if not (bool(torch.equal(q_sc, qs1)) and bool(torch.equal(k_sc, ks1)) and bool(torch.equal(v_sc, vs1))):
+                rope_scatter_ok = False
         _OK_ROPE_PACK = rope_ok
+        _OK_ROPE_SPLIT = rope_split_ok
+        _OK_ROPE_SCATTER = rope_scatter_ok
     except Exception:
         _OK_ROPE_PACK = False
+        _OK_ROPE_SPLIT = False
+        _OK_ROPE_SCATTER = False
 
-    # 4) Verify sink_rescale_sm120 & receive_gate_sm120
+    # 4) Verify sink_rescale_sm120, receive_gate_sm120 & fused 1-GPU sink_rescale_receive_gate_sm120
     try:
         valid = 31
         raw_o = torch.randn((1, valid, 8, 128), generator=g, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
@@ -244,9 +269,22 @@ def _verify_sm120_ext_once(ext: Any, device: torch.device) -> None:
         rg_ref = (unperm.float() * torch.sigmoid(gate_g)[..., None]).flatten(1).to(torch.bfloat16)
         rg1 = ext.receive_gate_sm120(back, gate_g, perm, T, 8, pdl)
         _OK_RECV = _rel_l2(rg1, rg_ref) <= 2e-3
+
+        raw_o64 = torch.randn((1, valid, 64, 128), generator=g, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
+        lse64 = torch.randn((1, 64, valid), generator=g, dtype=torch.float32).to(device=device)
+        sinks64 = torch.randn((64,), generator=g, dtype=torch.float32).to(device=device)
+        ws64 = torch.sigmoid(lse64[0].T * 0.6931471805599453 - sinks64)
+        y64_pad = torch.cat([
+            (raw_o64[0].float() * ws64[..., None]).to(torch.bfloat16),
+            torch.zeros((T - valid, 64, 128), device=device, dtype=torch.bfloat16),
+        ], dim=0)
+        sr_ref = (y64_pad[perm].float() * torch.sigmoid(gate_g)[..., None]).flatten(1).to(torch.bfloat16)
+        sr1 = ext.sink_rescale_receive_gate_sm120(raw_o64, lse64, sinks64, gate_g, perm, T, valid, 0.6931471805599453, pdl)
+        _OK_SINK_RECV = _rel_l2(sr1, sr_ref) <= 3e-3
     except Exception:
         _OK_SINK = False
         _OK_RECV = False
+        _OK_SINK_RECV = False
 
 
 def _get_sm120_ext(device: torch.device) -> Any:
@@ -555,6 +593,17 @@ def _expand_kv_zero_copy(k_t: torch.Tensor, v_t: torch.Tensor, h_q: int) -> tupl
     return k_t.repeat_interleave(rep, dim=1), v_t.repeat_interleave(rep, dim=1)
 
 
+def _slice_lse(lse: torch.Tensor, H: int, Sq: int) -> torch.Tensor:
+    """Slice padded LSE (`[1, H, Sq_pad]` / `[1, H, Sq_pad, 1]`) cleanly to `[1, H, Sq]` (safe for S8 compact A/T!)."""
+    if lse.ndim == 4 and lse.shape[-1] == 1:
+        lse = lse.squeeze(-1)
+    if lse.ndim == 3 and lse.shape[0] == 1 and lse.shape[1] == H and lse.shape[2] >= Sq:
+        return lse[:, :, :Sq]
+    if lse.ndim == 2 and lse.shape[0] == H and lse.shape[1] >= Sq:
+        return lse[:, :Sq].unsqueeze(0)
+    return lse.reshape(1, H, -1)[:, :, :Sq]
+
+
 def w2_run_raw_attn_lse(qv: torch.Tensor, kv: torch.Tensor, vv: torch.Tensor, backend: str):
     """qv [1, valid, H, D], kv/vv [1, valid, G, D] -> (out [1, valid, H, D], lse [1, H, valid])."""
     H = qv.shape[2]
@@ -566,7 +615,7 @@ def w2_run_raw_attn_lse(qv: torch.Tensor, kv: torch.Tensor, vv: torch.Tensor, ba
         from flash_attn.cute.interface import flash_attn_func as fa4_func
 
         out, lse = fa4_func(qv, kv, vv, softmax_scale=scale, return_lse=True)
-        return out, lse.reshape(1, H, Sq)
+        return out, _slice_lse(lse, H, Sq)
 
     if backend == "fa2_fwd":
         from flash_attn.flash_attn_interface import _flash_attn_forward
@@ -575,7 +624,7 @@ def w2_run_raw_attn_lse(qv: torch.Tensor, kv: torch.Tensor, vv: torch.Tensor, ba
             qv, kv, vv, 0.0, scale, causal=False, window_size_left=-1, window_size_right=-1,
             softcap=0.0, alibi_slopes=None, return_softmax=False,
         )
-        return res[0], res[1].reshape(1, H, Sq)
+        return res[0], _slice_lse(res[1], H, Sq)
 
     q_t, k_t, v_t = qv.transpose(1, 2), kv.transpose(1, 2), vv.transpose(1, 2)
 
@@ -584,7 +633,7 @@ def w2_run_raw_attn_lse(qv: torch.Tensor, kv: torch.Tensor, vv: torch.Tensor, ba
         out_t, lse = torch.ops.aten._scaled_dot_product_cudnn_attention(
             q_t, k_t, v_t, None, True, 0.0, False, False, scale=scale
         )[:2]
-        return out_t.transpose(1, 2), lse.reshape(1, H, Sq)
+        return out_t.transpose(1, 2), _slice_lse(lse, H, Sq)
 
     if backend == "cudnn_expand":
         # Zero-copy stride-0 expanded view `[1, H, valid, 128]` into cuDNN 9.19 FE!
@@ -592,40 +641,46 @@ def w2_run_raw_attn_lse(qv: torch.Tensor, kv: torch.Tensor, vv: torch.Tensor, ba
         out_t, lse = torch.ops.aten._scaled_dot_product_cudnn_attention(
             q_t, ke, ve, None, True, 0.0, False, False, scale=scale
         )[:2]
-        return out_t.transpose(1, 2), lse.reshape(1, H, Sq)
+        return out_t.transpose(1, 2), _slice_lse(lse, H, Sq)
 
     if backend == "aten_fa2_gqa":
         # Direct native GQA `[1, G, valid, 128]` into ATen FlashAttention-2 — ZERO KV copy!
         out_t, lse = torch.ops.aten._scaled_dot_product_flash_attention(
             q_t, k_t, v_t, 0.0, False, False, scale=scale
         )[:2]
-        return out_t.transpose(1, 2), lse.reshape(1, H, Sq)
+        return out_t.transpose(1, 2), _slice_lse(lse, H, Sq)
 
     if backend == "aten_fa2_expand":
         ke, ve = _expand_kv_zero_copy(k_t, v_t, H)
         out_t, lse = torch.ops.aten._scaled_dot_product_flash_attention(
             q_t, ke, ve, 0.0, False, False, scale=scale
         )[:2]
-        return out_t.transpose(1, 2), lse.reshape(1, H, Sq)
+        return out_t.transpose(1, 2), _slice_lse(lse, H, Sq)
+
+    if backend == "aten_eff_gqa":
+        out_t, lse = torch.ops.aten._scaled_dot_product_efficient_attention(
+            q_t, k_t, v_t, None, True, 0.0, False, scale=scale
+        )[:2]
+        return out_t.transpose(1, 2), _slice_lse(lse, H, Sq)
 
     if backend == "aten_eff_expand":
         ke, ve = _expand_kv_zero_copy(k_t, v_t, H)
         out_t, lse = torch.ops.aten._scaled_dot_product_efficient_attention(
             q_t, ke, ve, None, True, 0.0, False, scale=scale
         )[:2]
-        return out_t.transpose(1, 2), lse.reshape(1, H, Sq)
+        return out_t.transpose(1, 2), _slice_lse(lse, H, Sq)
 
     if backend == "cudnn_gqa_ckv":
         out_t, lse = torch.ops.aten._scaled_dot_product_cudnn_attention(
             q_t.contiguous(), k_t.contiguous(), v_t.contiguous(), None, True, 0.0, False, False, scale=scale
         )[:2]
-        return out_t.transpose(1, 2), lse.reshape(1, H, Sq)
+        return out_t.transpose(1, 2), _slice_lse(lse, H, Sq)
 
     if backend == "aten_fa2_gqa_ckv":
         out_t, lse = torch.ops.aten._scaled_dot_product_flash_attention(
             q_t.contiguous(), k_t.contiguous(), v_t.contiguous(), 0.0, False, False, scale=scale
         )[:2]
-        return out_t.transpose(1, 2), lse.reshape(1, H, Sq)
+        return out_t.transpose(1, 2), _slice_lse(lse, H, Sq)
 
     if backend == "cudnn":
         if k_t.shape[1] != H:
@@ -635,7 +690,7 @@ def w2_run_raw_attn_lse(qv: torch.Tensor, kv: torch.Tensor, vv: torch.Tensor, ba
         out_t, lse = torch.ops.aten._scaled_dot_product_cudnn_attention(
             q_t, k_t, v_t, None, True, 0.0, False, False, scale=scale
         )[:2]
-        return out_t.transpose(1, 2), lse.reshape(1, H, Sq)
+        return out_t.transpose(1, 2), _slice_lse(lse, H, Sq)
 
     if backend == "aten_fa2":
         if k_t.shape[1] != H:
@@ -645,40 +700,70 @@ def w2_run_raw_attn_lse(qv: torch.Tensor, kv: torch.Tensor, vv: torch.Tensor, ba
         out_t, lse = torch.ops.aten._scaled_dot_product_flash_attention(
             q_t, k_t, v_t, 0.0, False, False, scale=scale
         )[:2]
-        return out_t.transpose(1, 2), lse.reshape(1, H, Sq)
+        return out_t.transpose(1, 2), _slice_lse(lse, H, Sq)
 
     raise ValueError(f"Unknown attention backend: {backend}")
 
 
-def w2_select_attn_backend(device: torch.device, bf16_mod=None) -> str:
-    """Auto-verify zero-copy GQA backends on strided Ulysses views & micro-benchmark on SM120."""
+# Keep an unhooked reference so backend probing inside `w2_select_attn_backend` can NEVER be
+# hijacked or poisoned when external sparse attention or interval cache hooks wrap `w2_run_raw_attn_lse`.
+_w2_run_raw_attn_lse_impl = w2_run_raw_attn_lse
+
+
+def w2_select_attn_backend(
+    device: torch.device, bf16_mod=None, h_q: int = 8, g_kv: int = 1
+) -> str:
+    """Auto-verify zero-copy GQA backends for exact `(h_q, g_kv)` layout & micro-benchmark on SM120."""
     global _SM120_ATTN_BACKEND, _SM120_LSE_MULT
-    if _SM120_ATTN_BACKEND is not None:
+    shape_key = (int(h_q), int(g_kv))
+    cached = _SM120_ATTN_BACKEND_BY_SHAPE.get(shape_key)
+    if cached is not None:
+        chosen_name, chosen_mult = cached
+        _SM120_ATTN_BACKEND = chosen_name
+        _SM120_LSE_MULT = chosen_mult
         if bf16_mod is not None:
-            bf16_mod._SELECTED_ATTN_BACKEND = _SM120_ATTN_BACKEND
-            bf16_mod._SELECTED_LSE_MULT = _SM120_LSE_MULT
-        return _SM120_ATTN_BACKEND
+            bf16_mod._SELECTED_ATTN_BACKEND = chosen_name
+            bf16_mod._SELECTED_LSE_MULT = chosen_mult
+        return chosen_name
 
     forced = os.environ.get("MAGI2_ATTN_BACKEND", "").strip()
-    zero_copy_cands = [
-        "fa4",
-        "fa2_fwd",
-        "cudnn_gqa",
-        "cudnn_expand",
-        "aten_fa2_gqa",
-        "aten_fa2_expand",
-        "aten_eff_expand",
-    ]
-    fallback_cands = ["cudnn_gqa_ckv", "aten_fa2_gqa_ckv", "cudnn", "aten_fa2"]
+    if g_kv == 1:
+        zero_copy_cands = [
+            "fa4",
+            "fa2_fwd",
+            "cudnn_gqa",
+            "cudnn_expand",
+            "aten_fa2_gqa",
+            "aten_fa2_expand",
+            "aten_eff_expand",
+        ]
+        fallback_cands = ["cudnn_gqa_ckv", "aten_fa2_gqa_ckv", "cudnn", "aten_fa2"]
+    else:
+        # For 1-GPU / multi-GQA (`g_kv > 1`, e.g. H=64, G=8), NEVER prefer `*_expand` since `_expand_kv_zero_copy`
+        # falls back to 8x `repeat_interleave` copy! Benchmark native GQA backends (BSHD & BHSD) directly.
+        zero_copy_cands = [
+            "fa4",
+            "fa2_fwd",
+            "cudnn_gqa",
+            "aten_fa2_gqa",
+            "cudnn_gqa_ckv",
+            "aten_fa2_gqa_ckv",
+            "aten_eff_gqa",
+        ]
+        fallback_cands = ["cudnn", "aten_fa2"]
     candidates = [forced] if forced else (zero_copy_cands + fallback_cands)
 
-    # Calibrate on exact strided Ulysses split layout `[64, 10, 128].split((8, 1, 1), dim=1)` with `valid = 59`!
     g = torch.Generator(device="cpu").manual_seed(20261229)
-    packed = torch.randn((64, 10, 128), generator=g, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
-    qt_full, kt_full, vt_full = packed.split((8, 1, 1), dim=1)
     valid = 59
-    qt, kt, vt = qt_full[:valid], kt_full[:valid], vt_full[:valid]
-    st = torch.tensor([0.1, -0.2, 0.3, 0.0, -0.1, 0.25, 0.05, -0.15], device=device, dtype=torch.float32)
+    if g_kv == 1 and h_q == 8:
+        packed = torch.randn((64, 10, 128), generator=g, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
+        qt_full, kt_full, vt_full = packed.split((8, 1, 1), dim=1)
+        qt, kt, vt = qt_full[:valid], kt_full[:valid], vt_full[:valid]
+    else:
+        qt = torch.randn((valid, h_q, 128), generator=g, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
+        kt = torch.randn((valid, g_kv, 128), generator=g, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
+        vt = torch.randn((valid, g_kv, 128), generator=g, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
+    st = (torch.randn((h_q,), generator=g, dtype=torch.float32) * 0.2).to(device=device)
     ref = _exact_sinks_ref(qt, kt, vt, st)
 
     passing_zero_copy: list[tuple[str, float]] = []
@@ -688,17 +773,16 @@ def w2_select_attn_backend(device: torch.device, bf16_mod=None) -> str:
         if not cand:
             continue
         try:
-            out, lse = w2_run_raw_attn_lse(qt[None], kt[None], vt[None], cand)
-            if out.shape != (1, valid, 8, 128) or out.dtype != torch.bfloat16:
+            out, lse = _w2_run_raw_attn_lse_impl(qt[None], kt[None], vt[None], cand)
+            if out.shape != (1, valid, h_q, 128) or out.dtype != torch.bfloat16:
                 continue
             for mult in (1.0, 0.6931471805599453):
-                w = torch.sigmoid(lse.reshape(8, valid).float().T * mult - st)
+                w = torch.sigmoid(lse.reshape(h_q, valid).float().T * mult - st)
                 y = (out[0].float() * w[..., None]).to(torch.bfloat16)
                 cos = F.cosine_similarity(y.float().flatten(), ref.float().flatten(), dim=0).item()
                 rel = ((y.float() - ref.float()).norm() / ref.float().norm()).item()
                 if cos >= 0.99995 and rel <= 0.008:
-                    # Also verify bit-exact determinism across two back-to-back calls
-                    out2, lse2 = w2_run_raw_attn_lse(qt[None], kt[None], vt[None], cand)
+                    out2, lse2 = _w2_run_raw_attn_lse_impl(qt[None], kt[None], vt[None], cand)
                     if not (bool(torch.equal(out, out2)) and bool(torch.equal(lse, lse2))):
                         break
                     if cand in zero_copy_cands or forced:
@@ -713,44 +797,86 @@ def w2_select_attn_backend(device: torch.device, bf16_mod=None) -> str:
 
     chosen_name = "upstream"
     chosen_mult = 1.0
+    bench_timings: dict[str, float] = {}
 
-    if len(passing_zero_copy) == 1:
-        chosen_name, chosen_mult = passing_zero_copy[0]
-    elif len(passing_zero_copy) > 1 and not torch.cuda.is_current_stream_capturing():
-        # Fast 3-ms on-device micro-benchmark at S=4096 strided Ulysses layout to pick fastest SM120 kernel!
+    pool_cands = passing_zero_copy if passing_zero_copy else passing_fallback
+    if len(pool_cands) == 1:
+        chosen_name, chosen_mult = pool_cands[0]
+    elif len(pool_cands) > 1 and not torch.cuda.is_current_stream_capturing():
         try:
-            bench_pack = torch.randn((4096, 10, 128), device=device, dtype=torch.bfloat16)
-            qb, kb, vb = bench_pack.split((8, 1, 1), dim=1)
-            qv_b, kv_b, vv_b = qb[None, :4091], kb[None, :4091], vb[None, :4091]
+            if g_kv == 1 and h_q == 8:
+                bench_pack = torch.randn((4096, 10, 128), device=device, dtype=torch.bfloat16)
+                qb, kb, vb = bench_pack.split((8, 1, 1), dim=1)
+                qv_b, kv_b, vv_b = qb[None, :4091], kb[None, :4091], vb[None, :4091]
+            else:
+                # Benchmark at realistic S=16382 (matching 116962 % 8 == 2!) on contiguous BSHD Q/K/V
+                s_bench = 16382
+                qv_b = torch.randn((1, s_bench, h_q, 128), device=device, dtype=torch.bfloat16)
+                kv_b = torch.randn((1, s_bench, g_kv, 128), device=device, dtype=torch.bfloat16)
+                vv_b = torch.randn((1, s_bench, g_kv, 128), device=device, dtype=torch.bfloat16)
             best_ms = float("inf")
-            for cand_name, cand_mult in passing_zero_copy:
-                for _ in range(2):
-                    _ = w2_run_raw_attn_lse(qv_b, kv_b, vv_b, cand_name)
-                ev0 = torch.cuda.Event(enable_timing=True)
-                ev1 = torch.cuda.Event(enable_timing=True)
-                ev0.record()
-                for _ in range(3):
-                    _ = w2_run_raw_attn_lse(qv_b, kv_b, vv_b, cand_name)
-                ev1.record()
-                torch.cuda.synchronize(device)
-                ms = ev0.elapsed_time(ev1) / 3.0
-                if ms < best_ms:
-                    best_ms = ms
-                    chosen_name, chosen_mult = cand_name, cand_mult
-            del bench_pack, qb, kb, vb, qv_b, kv_b, vv_b
+            for cand_name, cand_mult in pool_cands:
+                try:
+                    for _ in range(3):
+                        _ = _w2_run_raw_attn_lse_impl(qv_b, kv_b, vv_b, cand_name)
+                    ev0 = torch.cuda.Event(enable_timing=True)
+                    ev1 = torch.cuda.Event(enable_timing=True)
+                    ev0.record()
+                    for _ in range(5):
+                        _ = _w2_run_raw_attn_lse_impl(qv_b, kv_b, vv_b, cand_name)
+                    ev1.record()
+                    torch.cuda.synchronize(device)
+                    ms = ev0.elapsed_time(ev1) / 5.0
+                    bench_timings[cand_name] = round(ms, 3)
+                    if ms < best_ms:
+                        best_ms = ms
+                        chosen_name, chosen_mult = cand_name, cand_mult
+                except Exception:
+                    continue
+            del qv_b, kv_b, vv_b
+            if g_kv == 1 and h_q == 8:
+                del bench_pack, qb, kb, vb
         except Exception:
-            chosen_name, chosen_mult = passing_zero_copy[0]
-    elif passing_zero_copy:
-        chosen_name, chosen_mult = passing_zero_copy[0]
-    elif passing_fallback:
-        chosen_name, chosen_mult = passing_fallback[0]
+            chosen_name, chosen_mult = pool_cands[0]
+    elif pool_cands:
+        chosen_name, chosen_mult = pool_cands[0]
 
+    _SM120_ATTN_BACKEND_BY_SHAPE[shape_key] = (chosen_name, chosen_mult)
     _SM120_ATTN_BACKEND = chosen_name
     _SM120_LSE_MULT = chosen_mult
     if bf16_mod is not None:
         bf16_mod._SELECTED_ATTN_BACKEND = chosen_name
         bf16_mod._SELECTED_LSE_MULT = chosen_mult
+    if g_kv > 1:
+        print(
+            f"[sm120_attn_mhc] Selected 1-GPU GQA backend (H={h_q},G={g_kv}): "
+            f"{chosen_name} (lse_mult={chosen_mult:.4f}, bench_ms={bench_timings})",
+            flush=True,
+        )
     return chosen_name
+
+
+def w2_run_raw_attn_lse_auto(
+    qv: torch.Tensor, kv: torch.Tensor, vv: torch.Tensor, bf16_mod=None
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Run auto-selected fastest SM120 native GQA backend for `(H, G)` and return `(out, lse, lse_mult)`."""
+    h_q = int(qv.shape[2])
+    g_kv = int(kv.shape[2])
+    backend = w2_select_attn_backend(qv.device, bf16_mod, h_q=h_q, g_kv=g_kv)
+    if backend == "upstream":
+        raise RuntimeError("No fast SM120 attention backend available")
+    _, lse_mult = _SM120_ATTN_BACKEND_BY_SHAPE[(h_q, g_kv)]
+    try:
+        out, lse = w2_run_raw_attn_lse(qv, kv, vv, backend)
+        return out, lse, lse_mult
+    except Exception:
+        for fb_b in ("cudnn_gqa", "aten_fa2_gqa", "cudnn_gqa_ckv", "aten_fa2_gqa_ckv", "cudnn", "aten_fa2"):
+            try:
+                out, lse = w2_run_raw_attn_lse(qv, kv, vv, fb_b)
+                return out, lse, lse_mult
+            except Exception:
+                continue
+        raise
 
 
 def make_w2_attention_with_sinks(bf16_mod):
@@ -762,21 +888,23 @@ def make_w2_attention_with_sinks(bf16_mod):
         valid: int,
         upstream_fn=None,
     ) -> torch.Tensor:
-        backend = w2_select_attn_backend(q.device, bf16_mod)
+        s_total, h_loc, d_dim = q.shape
+        g_loc = k.shape[1]
+        backend = w2_select_attn_backend(q.device, bf16_mod, h_q=h_loc, g_kv=g_loc)
         if backend == "upstream":
             if upstream_fn is not None:
                 return upstream_fn(q, k, v, sinks, valid)
             return _exact_sinks_ref(q[:valid], k[:valid], v[:valid], sinks)
 
-        s_total, h_loc, d_dim = q.shape
         if valid == 0:
             return torch.zeros_like(q, memory_format=torch.contiguous_format)
 
+        _, lse_mult = _SM120_ATTN_BACKEND_BY_SHAPE.get((int(h_loc), int(g_loc)), (backend, _SM120_LSE_MULT))
         qv, kv, vv = q[None, :valid], k[None, :valid], v[None, :valid]
         try:
             out, lse = w2_run_raw_attn_lse(qv, kv, vv, backend)
         except Exception:
-            for fb_b in ("aten_fa2_gqa", "cudnn_gqa", "aten_fa2_gqa_ckv", "aten_fa2"):
+            for fb_b in ("cudnn_gqa", "aten_fa2_gqa", "cudnn_gqa_ckv", "aten_fa2_gqa_ckv", "aten_fa2"):
                 try:
                     out, lse = w2_run_raw_attn_lse(qv, kv, vv, fb_b)
                     break
@@ -785,6 +913,7 @@ def make_w2_attention_with_sinks(bf16_mod):
             else:
                 raise
 
+        valid_q = min(int(valid), s_total)
         ext = _get_sm120_ext(q.device)
         if (
             ext is not None
@@ -800,7 +929,7 @@ def make_w2_attention_with_sinks(bf16_mod):
         ):
             s_contig = sinks if sinks.is_contiguous() else sinks.contiguous()
             return ext.sink_rescale_sm120(
-                out, lse, s_contig, s_total, valid, _SM120_LSE_MULT, _use_pdl()
+                out, lse, s_contig, s_total, valid_q, lse_mult, _use_pdl()
             )
 
         if h_loc == 8 and d_dim == 128 and out.stride(-1) == 1:
@@ -811,8 +940,8 @@ def make_w2_attention_with_sinks(bf16_mod):
                 lse,
                 s_contig,
                 y,
-                valid,
-                _SM120_LSE_MULT,
+                valid_q,
+                lse_mult,
                 out.stride(1),
                 out.stride(2),
                 lse.stride(1),
@@ -820,10 +949,10 @@ def make_w2_attention_with_sinks(bf16_mod):
             )
             return y
 
-        weight = torch.sigmoid(lse.reshape(h_loc, valid).float().T * _SM120_LSE_MULT - sinks.float())
+        weight = torch.sigmoid(lse[0].float().T * lse_mult - sinks.float())
         z = (out[0].float() * weight[..., None]).to(q.dtype)
-        if valid < s_total:
-            z = torch.cat((z, z.new_zeros(s_total - valid, h_loc, d_dim)))
+        if valid_q < s_total:
+            z = torch.cat((z, z.new_zeros(s_total - valid_q, h_loc, d_dim)))
         return z
 
     return w2_attention_with_sinks
@@ -895,6 +1024,7 @@ def install_override(m, bf16_mod) -> None:
         return w2_sinks_fn(q, k, v, sinks, valid, orig_attn_sinks)
 
     m.attention_with_sinks = direct_attention_with_sinks
+    m._sm120_am_direct_sinks = direct_attention_with_sinks
 
     # --- 5a. SM120 PDL `HyperConnection.pre` & `HyperConnection.post` ---
     def sm120_mhc_pre(self, s: torch.Tensor, ctx):

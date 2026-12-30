@@ -809,7 +809,169 @@ __device__ __forceinline__ int find_expert_bsearch_dev(
   return lo;
 }
 
+template <bool kSwizzledWsf>
+__device__ __forceinline__ uint2 load_wsf_u2(
+    const uint8_t* __restrict__ Wsf_e, int row, int k_sf, int G16) {
+  if constexpr (!kSwizzledWsf) {
+    return *reinterpret_cast<const uint2*>(
+        Wsf_e + static_cast<int64_t>(row) * G16 + k_sf);
+  } else {
+    // CuTe 32x4x4 swizzled scale layout matching nvfp4_codec.py:
+    // sw(r, c) = (r/128)*(128*G16) + (c/4)*512 + (r%32)*16 + ((r/32)%4)*4 + (c%4)
+    // k_sf = blk * 8 -> 4-byte contiguous chunks at c/4 = (k_sf>>2) and (k_sf>>2)+1
+    const int64_t off0 =
+        static_cast<int64_t>(row >> 7) * (128 * G16) +
+        static_cast<int64_t>(k_sf >> 2) * 512 +
+        ((row & 31) << 4) +
+        (((row >> 5) & 3) << 2);
+    const uint32_t v0 = __ldg(reinterpret_cast<const uint32_t*>(Wsf_e + off0));
+    const uint32_t v1 = __ldg(reinterpret_cast<const uint32_t*>(Wsf_e + off0 + 512));
+    return make_uint2(v0, v1);
+  }
+}
+
+__device__ __forceinline__ float eval_swiglu7_safe(float g_raw, float u_raw) {
+  const float g = fminf(g_raw, 7.0f);
+  const float u = fminf(fmaxf(u_raw, -7.0f), 7.0f);
+  const float silu = (g < -40.0f) ? 0.0f : (g / (1.0f + expf(-1.702f * g)));
+  return silu * (u + 1.0f);
+}
+
 template <bool kTwoSlice>
+__device__ __forceinline__ void quant_store_block16_nvfp4(
+    float v0, float v1, float v2, float v3,
+    bool row_ok, int64_t m_row, int g16_col, int F_DIM, int tid_g,
+    uint8_t* __restrict__ Out_q0, uint8_t* __restrict__ Out_sf0,
+    uint8_t* __restrict__ Out_q1, uint8_t* __restrict__ Out_sf1) {
+  // SwiGLU7 is mathematically clamped to [-42, +56], so constant g_scale = 1/48
+  // maps max |v| = 56.0 -> raw_s = 56.0 * (48/6) = 448.0 (exact E4M3FN max, zero overflow!).
+  constexpr float kHidGScale = 1.0f / 48.0f;
+  constexpr float kInvHidGScaleDiv6 = 8.0f;  // 48.0f / 6.0f
+
+  float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+  const float raw_s0 = fminf(fmaxf(amax * kInvHidGScaleDiv6, 0.0f), 448.0f);
+  const __nv_fp8_e4m3 f_sf0(raw_s0);
+  const float eff_s0 = static_cast<float>(f_sf0) * kHidGScale;
+  const float inv_eff0 = (eff_s0 > 0.0f) ? (1.0f / eff_s0) : 0.0f;
+
+  const uint32_t b_lo0 = cvt_fp4x2(v1 * inv_eff0, v0 * inv_eff0) & 0xFFu;
+  const uint32_t b_hi0 = cvt_fp4x2(v3 * inv_eff0, v2 * inv_eff0) & 0xFFu;
+
+  const uint32_t lo0_pack = b_lo0
+      | (__shfl_down_sync(0xFFFFFFFFu, b_lo0, 1) << 8)
+      | (__shfl_down_sync(0xFFFFFFFFu, b_lo0, 2) << 16)
+      | (__shfl_down_sync(0xFFFFFFFFu, b_lo0, 3) << 24);
+  const uint32_t hi0_pack = b_hi0
+      | (__shfl_down_sync(0xFFFFFFFFu, b_hi0, 1) << 8)
+      | (__shfl_down_sync(0xFFFFFFFFu, b_hi0, 2) << 16)
+      | (__shfl_down_sync(0xFFFFFFFFu, b_hi0, 3) << 24);
+
+  const bool do_store = row_ok && (tid_g == 0) && (g16_col < (F_DIM >> 4));
+  if (do_store) {
+    *reinterpret_cast<uint2*>(Out_q0 + m_row * (F_DIM >> 1) + static_cast<int64_t>(g16_col) * 8) =
+        make_uint2(lo0_pack, hi0_pack);
+    Out_sf0[m_row * (F_DIM >> 4) + g16_col] = f_sf0.__x;
+  }
+
+  if constexpr (kTwoSlice) {
+    const float r0 = v0 - kE2M1Lut[b_lo0 & 0xFu] * eff_s0;
+    const float r1 = v1 - kE2M1Lut[(b_lo0 >> 4) & 0xFu] * eff_s0;
+    const float r2 = v2 - kE2M1Lut[b_hi0 & 0xFu] * eff_s0;
+    const float r3 = v3 - kE2M1Lut[(b_hi0 >> 4) & 0xFu] * eff_s0;
+
+    float amax1 = fmaxf(fmaxf(fabsf(r0), fabsf(r1)), fmaxf(fabsf(r2), fabsf(r3)));
+    amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 1));
+    amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 2));
+
+    const float raw_s1 = fminf(fmaxf(amax1 * kInvHidGScaleDiv6, 0.0f), 448.0f);
+    const __nv_fp8_e4m3 f_sf1(raw_s1);
+    const float eff_s1 = static_cast<float>(f_sf1) * kHidGScale;
+    const float inv_eff1 = (eff_s1 > 0.0f) ? (1.0f / eff_s1) : 0.0f;
+
+    const uint32_t b_lo1 = cvt_fp4x2(r1 * inv_eff1, r0 * inv_eff1) & 0xFFu;
+    const uint32_t b_hi1 = cvt_fp4x2(r3 * inv_eff1, r2 * inv_eff1) & 0xFFu;
+
+    const uint32_t lo1_pack = b_lo1
+        | (__shfl_down_sync(0xFFFFFFFFu, b_lo1, 1) << 8)
+        | (__shfl_down_sync(0xFFFFFFFFu, b_lo1, 2) << 16)
+        | (__shfl_down_sync(0xFFFFFFFFu, b_lo1, 3) << 24);
+    const uint32_t hi1_pack = b_hi1
+        | (__shfl_down_sync(0xFFFFFFFFu, b_hi1, 1) << 8)
+        | (__shfl_down_sync(0xFFFFFFFFu, b_hi1, 2) << 16)
+        | (__shfl_down_sync(0xFFFFFFFFu, b_hi1, 3) << 24);
+
+    if (do_store) {
+      *reinterpret_cast<uint2*>(Out_q1 + m_row * (F_DIM >> 1) + static_cast<int64_t>(g16_col) * 8) =
+          make_uint2(lo1_pack, hi1_pack);
+      Out_sf1[m_row * (F_DIM >> 4) + g16_col] = f_sf1.__x;
+    }
+  }
+}
+
+__global__ __launch_bounds__(512)
+void build_expert_tile_schedule_kernel(
+    const int32_t* __restrict__ offsets,
+    int32_t* __restrict__ row_offsets,
+    int32_t* __restrict__ tile_offsets,
+    int num_experts,
+    int block_m) {
+  __shared__ int32_t s_warp[16];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  int32_t running_tiles = 0;
+  for (int base = 0; base < num_experts; base += 512) {
+    const int g = base + tid;
+    int32_t prev_r = 0;
+    int32_t tiles = 0;
+    if (g < num_experts) {
+      const int32_t end_r = offsets[g];
+      prev_r = (g > 0) ? offsets[g - 1] : 0;
+      const int32_t cnt = end_r - prev_r;
+      tiles = (cnt > 0) ? ((cnt + block_m - 1) / block_m) : 0;
+    }
+
+    int32_t inc = tiles;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int32_t n = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+      if (lane >= off) inc += n;
+    }
+    if (lane == 31) s_warp[warp] = inc;
+    __syncthreads();
+
+    if (warp == 0) {
+      int32_t wv = (lane < 16) ? s_warp[lane] : 0;
+#pragma unroll
+      for (int off = 1; off < 16; off <<= 1) {
+        const int32_t n = __shfl_up_sync(0xFFFFFFFFu, wv, off);
+        if (lane >= off) wv += n;
+      }
+      if (lane < 16) s_warp[lane] = wv;
+    }
+    __syncthreads();
+
+    const int32_t warp_prefix = (warp > 0) ? s_warp[warp - 1] : 0;
+    const int32_t total_inc = running_tiles + warp_prefix + inc;
+    if (g < num_experts) {
+      row_offsets[g] = prev_r;
+      tile_offsets[g] = total_inc - tiles;
+    }
+    running_tiles += s_warp[15];
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    row_offsets[num_experts] = (num_experts > 0) ? offsets[num_experts - 1] : 0;
+    tile_offsets[num_experts] = running_tiles;
+  }
+}
+
+template <bool kTwoSlice, bool kSwizzledWsf = false, bool kOutNvfp4 = false>
 __global__ __launch_bounds__(128, 3)
 void grouped_nvfp4_gate_up_swiglu7_sm120_kernel(
     const uint8_t* __restrict__ A_q0,          // [M_tok, K/2]
@@ -820,7 +982,11 @@ void grouped_nvfp4_gate_up_swiglu7_sm120_kernel(
     const uint8_t* __restrict__ W_q,           // [E_tot, 2*F_DIM, K/2]
     const uint8_t* __restrict__ W_sf,          // [E_tot, 2*F_DIM, K/16]
     const float* __restrict__ W_g_scale,       // [E_tot] or [1]
-    __nv_bfloat16* __restrict__ Out_bf16,      // [M_tok, F_DIM]
+    __nv_bfloat16* __restrict__ Out_bf16,      // [M_tok, F_DIM] (if !kOutNvfp4)
+    uint8_t* __restrict__ Out_q0,              // [M_tok, F_DIM/2] (if kOutNvfp4)
+    uint8_t* __restrict__ Out_sf0,             // [M_tok, F_DIM/16] (if kOutNvfp4)
+    uint8_t* __restrict__ Out_q1,              // [M_tok, F_DIM/2] (if kOutNvfp4 && kTwoSlice)
+    uint8_t* __restrict__ Out_sf1,             // [M_tok, F_DIM/16] (if kOutNvfp4 && kTwoSlice)
     const int32_t* __restrict__ RowOffsets,    // [num_experts + 1]
     const int32_t* __restrict__ TileOffsets,   // [num_experts + 1]
     int expert_base,
@@ -925,13 +1091,13 @@ void grouped_nvfp4_gate_up_swiglu7_sm120_kernel(
       }
       const int nu_row = F_DIM + n_cta_base + tid;
       s_SWu[tid] = ((n_cta_base + tid) < F_DIM)
-          ? *reinterpret_cast<const uint2*>(Wsf_e + static_cast<int64_t>(nu_row) * G16 + k_sf)
+          ? load_wsf_u2<kSwizzledWsf>(Wsf_e, nu_row, k_sf, G16)
           : make_uint2(0u, 0u);
     } else {
       const int r = tid - 64;
       const int ng_row = n_cta_base + r;
       s_SWg[r] = (ng_row < F_DIM)
-          ? *reinterpret_cast<const uint2*>(Wsf_e + static_cast<int64_t>(ng_row) * G16 + k_sf)
+          ? load_wsf_u2<kSwizzledWsf>(Wsf_e, ng_row, k_sf, G16)
           : make_uint2(0u, 0u);
     }
     __syncthreads();
@@ -1031,40 +1197,55 @@ void grouped_nvfp4_gate_up_swiglu7_sm120_kernel(
     const float sc0 = ok0 ? (A_row_scale[m0] * w_gs) : 0.0f;
     const float sc1 = ok1 ? (A_row_scale[m1] * w_gs) : 0.0f;
 
+    if constexpr (kOutNvfp4) {
+      // Zero-SMEM, 4-lane warp-shuffle fused SwiGLU7 -> NVFP4 block-16 quantizer!
+      // Eliminates [M_tok, F_DIM] BF16 hid buffer + quantize_act_nvfp4_b16(hid) completely!
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
-      const int n_col = n_cta_base + warp_n * 32 + ni * 8 + tid_g * 2;
-      if (n_col + 1 < F_DIM) {
-        if (ok0) {
-          float g0 = fminf(acc_g[mi][ni][0] * sc0, 7.0f);
-          float u0 = fminf(fmaxf(acc_u[mi][ni][0] * sc0, -7.0f), 7.0f);
-          float h0 = (g0 / (1.0f + expf(-1.702f * g0))) * (u0 + 1.0f);
+      for (int b = 0; b < 2; ++b) {
+        const int ni0 = 2 * b;
+        const int ni1 = 2 * b + 1;
+        const int g16_col = ((n_cta_base + warp_n * 32) >> 4) + b;
 
-          float g1 = fminf(acc_g[mi][ni][1] * sc0, 7.0f);
-          float u1 = fminf(fmaxf(acc_u[mi][ni][1] * sc0, -7.0f), 7.0f);
-          float h1 = (g1 / (1.0f + expf(-1.702f * g1))) * (u1 + 1.0f);
+        const float h0_0 = eval_swiglu7_safe(acc_g[mi][ni0][0] * sc0, acc_u[mi][ni0][0] * sc0);
+        const float h0_1 = eval_swiglu7_safe(acc_g[mi][ni0][1] * sc0, acc_u[mi][ni0][1] * sc0);
+        const float h0_2 = eval_swiglu7_safe(acc_g[mi][ni1][0] * sc0, acc_u[mi][ni1][0] * sc0);
+        const float h0_3 = eval_swiglu7_safe(acc_g[mi][ni1][1] * sc0, acc_u[mi][ni1][1] * sc0);
+        quant_store_block16_nvfp4<kTwoSlice>(
+            h0_0, h0_1, h0_2, h0_3, ok0, m0, g16_col, F_DIM, tid_g,
+            Out_q0, Out_sf0, Out_q1, Out_sf1);
 
-          *reinterpret_cast<__nv_bfloat162*>(Out_bf16 + m0 * F_DIM + n_col) =
-              __floats2bfloat162_rn(h0, h1);
-        }
-        if (ok1) {
-          float g2 = fminf(acc_g[mi][ni][2] * sc1, 7.0f);
-          float u2 = fminf(fmaxf(acc_u[mi][ni][2] * sc1, -7.0f), 7.0f);
-          float h2 = (g2 / (1.0f + expf(-1.702f * g2))) * (u2 + 1.0f);
-
-          float g3 = fminf(acc_g[mi][ni][3] * sc1, 7.0f);
-          float u3 = fminf(fmaxf(acc_u[mi][ni][3] * sc1, -7.0f), 7.0f);
-          float h3 = (g3 / (1.0f + expf(-1.702f * g3))) * (u3 + 1.0f);
-
-          *reinterpret_cast<__nv_bfloat162*>(Out_bf16 + m1 * F_DIM + n_col) =
-              __floats2bfloat162_rn(h2, h3);
+        const float h1_0 = eval_swiglu7_safe(acc_g[mi][ni0][2] * sc1, acc_u[mi][ni0][2] * sc1);
+        const float h1_1 = eval_swiglu7_safe(acc_g[mi][ni0][3] * sc1, acc_u[mi][ni0][3] * sc1);
+        const float h1_2 = eval_swiglu7_safe(acc_g[mi][ni1][2] * sc1, acc_u[mi][ni1][2] * sc1);
+        const float h1_3 = eval_swiglu7_safe(acc_g[mi][ni1][3] * sc1, acc_u[mi][ni1][3] * sc1);
+        quant_store_block16_nvfp4<kTwoSlice>(
+            h1_0, h1_1, h1_2, h1_3, ok1, m1, g16_col, F_DIM, tid_g,
+            Out_q0, Out_sf0, Out_q1, Out_sf1);
+      }
+    } else {
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int n_col = n_cta_base + warp_n * 32 + ni * 8 + tid_g * 2;
+        if (n_col + 1 < F_DIM) {
+          if (ok0) {
+            float h0 = eval_swiglu7_safe(acc_g[mi][ni][0] * sc0, acc_u[mi][ni][0] * sc0);
+            float h1 = eval_swiglu7_safe(acc_g[mi][ni][1] * sc0, acc_u[mi][ni][1] * sc0);
+            *reinterpret_cast<__nv_bfloat162*>(Out_bf16 + m0 * F_DIM + n_col) =
+                __floats2bfloat162_rn(h0, h1);
+          }
+          if (ok1) {
+            float h2 = eval_swiglu7_safe(acc_g[mi][ni][2] * sc1, acc_u[mi][ni][2] * sc1);
+            float h3 = eval_swiglu7_safe(acc_g[mi][ni][3] * sc1, acc_u[mi][ni][3] * sc1);
+            *reinterpret_cast<__nv_bfloat162*>(Out_bf16 + m1 * F_DIM + n_col) =
+                __floats2bfloat162_rn(h2, h3);
+          }
         }
       }
     }
   }
 }
 
-template <bool kTwoSlice>
+template <bool kTwoSlice, bool kSwizzledWsf = false>
 __global__ __launch_bounds__(128, 4)
 void grouped_nvfp4_down_sm120_kernel(
     const uint8_t* __restrict__ A_q0,          // [M_tok, F_DIM/2]
@@ -1082,7 +1263,8 @@ void grouped_nvfp4_down_sm120_kernel(
     int num_experts,
     int D_DIM,
     int F_DIM,
-    bool per_expert_wscale) {
+    bool per_expert_wscale,
+    bool per_row_ascale) {
   const int pid_m = blockIdx.x;
   const int tot_tiles = TileOffsets[num_experts];
   if (pid_m >= tot_tiles) return;
@@ -1127,51 +1309,77 @@ void grouped_nvfp4_down_sm120_kernel(
     }
   }
 
-  for (int blk = 0; blk < num_blks; ++blk) {
-    const int k_byte = blk * 64;
-    const int k_sf = blk * 8;
+  // Software-pipelined K-loop: prefetch block `blk + 1` global loads into registers while
+  // executing SM120 `mxf4nvf4` Tensor Core MMAs for block `blk` (zero extra SMEM!).
+  const int r0 = tid >> 2;
+  const int c4_0 = tid & 3;
+  const int sw0 = c4_0 ^ ((r0 >> 1) & 3);
+  const int m_row0 = r_start + r0;
+  const bool m_ok0 = (m_row0 < r_end);
+  const int nd_row0 = n_cta_base + r0;
+  const bool nd_ok0 = (nd_row0 < D_DIM);
+  const uint8_t* aq0_p0 = A_q0 + static_cast<int64_t>(m_row0) * F2 + c4_0 * 16;
+  const uint8_t* aq1_p0 = kTwoSlice ? (A_q1 + static_cast<int64_t>(m_row0) * F2 + c4_0 * 16) : nullptr;
+  const uint8_t* wd_p0  = Wq_e + static_cast<int64_t>(nd_row0) * F2 + c4_0 * 16;
 
-#pragma unroll
-    for (int step = 0; step < 2; ++step) {
-      const int idx = tid + step * 128;
-      const int r = idx >> 2;
-      const int c4 = idx & 3;
-      const int c4_sw = c4 ^ ((r >> 1) & 3);
-      const int m_row = r_start + r;
-      const bool m_ok = (m_row < r_end);
+  const int r1 = (tid + 128) >> 2;
+  const int c4_1 = (tid + 128) & 3;
+  const int sw1 = c4_1 ^ ((r1 >> 1) & 3);
+  const int m_row1 = r_start + r1;
+  const bool m_ok1 = (m_row1 < r_end);
+  const int nd_row1 = n_cta_base + r1;
+  const bool nd_ok1 = (nd_row1 < D_DIM);
+  const uint8_t* aq0_p1 = A_q0 + static_cast<int64_t>(m_row1) * F2 + c4_1 * 16;
+  const uint8_t* aq1_p1 = kTwoSlice ? (A_q1 + static_cast<int64_t>(m_row1) * F2 + c4_1 * 16) : nullptr;
+  const uint8_t* wd_p1  = Wq_e + static_cast<int64_t>(nd_row1) * F2 + c4_1 * 16;
 
-      s_A0[r][c4_sw] = m_ok
-          ? *reinterpret_cast<const uint4*>(A_q0 + static_cast<int64_t>(m_row) * F2 + k_byte + c4 * 16)
-          : make_uint4(0u, 0u, 0u, 0u);
-      if constexpr (kTwoSlice) {
-        s_A1[r][c4_sw] = m_ok
-            ? *reinterpret_cast<const uint4*>(A_q1 + static_cast<int64_t>(m_row) * F2 + k_byte + c4 * 16)
-            : make_uint4(0u, 0u, 0u, 0u);
-      }
+  const bool is_sf_a = (tid < 64);
+  const int sf_m_row = r_start + tid;
+  const bool sf_m_ok = is_sf_a && (sf_m_row < r_end);
+  const int sf_nd_row = n_cta_base + (tid - 64);
+  const bool sf_nd_ok = (!is_sf_a) && (sf_nd_row < D_DIM);
 
-      const int nd_row = n_cta_base + r;
-      s_Wd[r][c4_sw] = (nd_row < D_DIM)
-          ? ld_stream_u4(Wq_e + static_cast<int64_t>(nd_row) * F2 + k_byte + c4 * 16)
-          : make_uint4(0u, 0u, 0u, 0u);
+  uint4 p_A0_0 = m_ok0 ? *reinterpret_cast<const uint4*>(aq0_p0) : make_uint4(0u, 0u, 0u, 0u);
+  uint4 p_A0_1 = m_ok1 ? *reinterpret_cast<const uint4*>(aq0_p1) : make_uint4(0u, 0u, 0u, 0u);
+  uint4 p_A1_0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 p_A1_1 = make_uint4(0u, 0u, 0u, 0u);
+  if constexpr (kTwoSlice) {
+    p_A1_0 = m_ok0 ? *reinterpret_cast<const uint4*>(aq1_p0) : make_uint4(0u, 0u, 0u, 0u);
+    p_A1_1 = m_ok1 ? *reinterpret_cast<const uint4*>(aq1_p1) : make_uint4(0u, 0u, 0u, 0u);
+  }
+  uint4 p_Wd_0 = nd_ok0 ? ld_stream_u4(wd_p0) : make_uint4(0u, 0u, 0u, 0u);
+  uint4 p_Wd_1 = nd_ok1 ? ld_stream_u4(wd_p1) : make_uint4(0u, 0u, 0u, 0u);
+
+  uint2 p_sf0 = make_uint2(0u, 0u);
+  uint2 p_sf1 = make_uint2(0u, 0u);
+  if (is_sf_a) {
+    p_sf0 = sf_m_ok
+        ? *reinterpret_cast<const uint2*>(A_sf0 + static_cast<int64_t>(sf_m_row) * G16)
+        : make_uint2(0u, 0u);
+    if constexpr (kTwoSlice) {
+      p_sf1 = sf_m_ok
+          ? *reinterpret_cast<const uint2*>(A_sf1 + static_cast<int64_t>(sf_m_row) * G16)
+          : make_uint2(0u, 0u);
     }
+  } else {
+    p_sf0 = sf_nd_ok ? load_wsf_u2<kSwizzledWsf>(Wsf_e, sf_nd_row, 0, G16) : make_uint2(0u, 0u);
+  }
 
-    if (tid < 64) {
-      const int m_row = r_start + tid;
-      const bool m_ok = (m_row < r_end);
-      s_SA0[tid] = m_ok
-          ? *reinterpret_cast<const uint2*>(A_sf0 + static_cast<int64_t>(m_row) * G16 + k_sf)
-          : make_uint2(0u, 0u);
-      if constexpr (kTwoSlice) {
-        s_SA1[tid] = m_ok
-            ? *reinterpret_cast<const uint2*>(A_sf1 + static_cast<int64_t>(m_row) * G16 + k_sf)
-            : make_uint2(0u, 0u);
-      }
+  for (int blk = 0; blk < num_blks; ++blk) {
+    s_A0[r0][sw0] = p_A0_0;
+    s_A0[r1][sw1] = p_A0_1;
+    if constexpr (kTwoSlice) {
+      s_A1[r0][sw0] = p_A1_0;
+      s_A1[r1][sw1] = p_A1_1;
+    }
+    s_Wd[r0][sw0] = p_Wd_0;
+    s_Wd[r1][sw1] = p_Wd_1;
+
+    if (is_sf_a) {
+      s_SA0[tid] = p_sf0;
+      if constexpr (kTwoSlice) s_SA1[tid] = p_sf1;
     } else {
-      const int r = tid - 64;
-      const int nd_row = n_cta_base + r;
-      s_SWd[r] = (nd_row < D_DIM)
-          ? *reinterpret_cast<const uint2*>(Wsf_e + static_cast<int64_t>(nd_row) * G16 + k_sf)
-          : make_uint2(0u, 0u);
+      s_SWd[tid - 64] = p_sf0;
     }
     __syncthreads();
 
@@ -1197,6 +1405,32 @@ void grouped_nvfp4_down_sm120_kernel(
         transpose_4x4(bv0, tid_g, a0_s2[mi][0], a0_s2[mi][2], a1_s2[mi][0], a1_s2[mi][2]);
         transpose_4x4(bv1, tid_g, a0_s2[mi][1], a0_s2[mi][3], a1_s2[mi][1], a1_s2[mi][3]);
         sa1_p[mi] = s_SA1[ar0 + (tid_g & 1) * 8];
+      }
+    }
+
+    // Issue next block's global loads into private registers BEFORE Tensor Core MMA loop!
+    if (blk + 1 < num_blks) {
+      const int nxt_byte = (blk + 1) * 64;
+      const int nxt_sf = (blk + 1) * 8;
+      p_A0_0 = m_ok0 ? *reinterpret_cast<const uint4*>(aq0_p0 + nxt_byte) : make_uint4(0u, 0u, 0u, 0u);
+      p_A0_1 = m_ok1 ? *reinterpret_cast<const uint4*>(aq0_p1 + nxt_byte) : make_uint4(0u, 0u, 0u, 0u);
+      if constexpr (kTwoSlice) {
+        p_A1_0 = m_ok0 ? *reinterpret_cast<const uint4*>(aq1_p0 + nxt_byte) : make_uint4(0u, 0u, 0u, 0u);
+        p_A1_1 = m_ok1 ? *reinterpret_cast<const uint4*>(aq1_p1 + nxt_byte) : make_uint4(0u, 0u, 0u, 0u);
+      }
+      p_Wd_0 = nd_ok0 ? ld_stream_u4(wd_p0 + nxt_byte) : make_uint4(0u, 0u, 0u, 0u);
+      p_Wd_1 = nd_ok1 ? ld_stream_u4(wd_p1 + nxt_byte) : make_uint4(0u, 0u, 0u, 0u);
+      if (is_sf_a) {
+        p_sf0 = sf_m_ok
+            ? *reinterpret_cast<const uint2*>(A_sf0 + static_cast<int64_t>(sf_m_row) * G16 + nxt_sf)
+            : make_uint2(0u, 0u);
+        if constexpr (kTwoSlice) {
+          p_sf1 = sf_m_ok
+              ? *reinterpret_cast<const uint2*>(A_sf1 + static_cast<int64_t>(sf_m_row) * G16 + nxt_sf)
+              : make_uint2(0u, 0u);
+        }
+      } else {
+        p_sf0 = sf_nd_ok ? load_wsf_u2<kSwizzledWsf>(Wsf_e, sf_nd_row, nxt_sf, G16) : make_uint2(0u, 0u);
       }
     }
 
@@ -1235,14 +1469,15 @@ void grouped_nvfp4_down_sm120_kernel(
     if (blk + 1 < num_blks) __syncthreads();
   }
 
+  const float a_gs_const = per_row_ascale ? 0.0f : A_row_scale[0];
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
     const int64_t m0 = static_cast<int64_t>(r_start + warp_m * 32 + mi * 16 + grp);
     const int64_t m1 = m0 + 8;
     const bool ok0 = (m0 < r_end);
     const bool ok1 = (m1 < r_end);
-    const float sc0 = ok0 ? (A_row_scale[m0] * w_gs) : 0.0f;
-    const float sc1 = ok1 ? (A_row_scale[m1] * w_gs) : 0.0f;
+    const float sc0 = ok0 ? ((per_row_ascale ? A_row_scale[m0] : a_gs_const) * w_gs) : 0.0f;
+    const float sc1 = ok1 ? ((per_row_ascale ? A_row_scale[m1] : a_gs_const) * w_gs) : 0.0f;
 
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
@@ -1798,6 +2033,32 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   return std::make_tuple(q0, sf0, q1, sf1, row_scale);
 }
 
+void build_expert_tile_schedule_sm120(
+    torch::Tensor offsets,
+    torch::Tensor row_offsets,
+    torch::Tensor tile_offsets,
+    int64_t block_m) {
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(offsets));
+  TORCH_CHECK(offsets.is_cuda() && row_offsets.is_cuda() && tile_offsets.is_cuda(), "Tensors must be CUDA");
+  TORCH_CHECK(offsets.scalar_type() == torch::kInt32 &&
+              row_offsets.scalar_type() == torch::kInt32 &&
+              tile_offsets.scalar_type() == torch::kInt32,
+              "Schedule tensors must be int32");
+  TORCH_CHECK(offsets.is_contiguous() && row_offsets.is_contiguous() && tile_offsets.is_contiguous(),
+              "Schedule tensors must be contiguous");
+  const int64_t num_experts = offsets.numel();
+  TORCH_CHECK(row_offsets.numel() >= num_experts + 1 && tile_offsets.numel() >= num_experts + 1,
+              "row_offsets and tile_offsets must have at least num_experts + 1 elements");
+  TORCH_CHECK(block_m > 0, "block_m must be > 0");
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  build_expert_tile_schedule_kernel<<<1, 512, 0, stream>>>(
+      offsets.data_ptr<int32_t>(),
+      row_offsets.data_ptr<int32_t>(),
+      tile_offsets.data_ptr<int32_t>(),
+      static_cast<int>(num_experts),
+      static_cast<int>(block_m));
+}
+
 torch::Tensor grouped_nvfp4_gate_up_swiglu7(
     torch::Tensor a_q0,
     torch::Tensor a_sf0,
@@ -1814,10 +2075,12 @@ torch::Tensor grouped_nvfp4_gate_up_swiglu7(
     int64_t f_dim,
     int64_t k_dim,
     int64_t max_tiles,
-    bool two_slice) {
+    bool two_slice,
+    bool swizzled_wsf = false) {
   const at::cuda::OptionalCUDAGuard device_guard(device_of(a_q0));
   TORCH_CHECK(get_cached_major(a_q0.get_device()) == 12, "grouped_nvfp4_gate_up_swiglu7 requires SM120");
   TORCH_CHECK((k_dim % 128) == 0 && (f_dim % 64) == 0, "Requires k_dim % 128 == 0 and f_dim % 64 == 0");
+  TORCH_CHECK(!swizzled_wsf || ((2 * f_dim) % 128) == 0, "swizzled_wsf requires 2*f_dim % 128 == 0");
 
   const int64_t M_tok = a_q0.size(0);
   auto out = torch::empty({M_tok, f_dim}, torch::TensorOptions().dtype(torch::kBFloat16).device(a_q0.device()));
@@ -1840,17 +2103,130 @@ torch::Tensor grouped_nvfp4_gate_up_swiglu7(
   const int32_t* top = tile_offsets.data_ptr<int32_t>();
 
   if (two_slice) {
-    grouped_nvfp4_gate_up_swiglu7_sm120_kernel<true><<<grid, 128, 0, stream>>>(
-        aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp, rop, top,
-        static_cast<int>(expert_base), static_cast<int>(num_experts),
-        static_cast<int>(f_dim), static_cast<int>(k_dim), per_expert_ws);
+    if (swizzled_wsf) {
+      grouped_nvfp4_gate_up_swiglu7_sm120_kernel<true, true, false><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp,
+          nullptr, nullptr, nullptr, nullptr, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(f_dim), static_cast<int>(k_dim), per_expert_ws);
+    } else {
+      grouped_nvfp4_gate_up_swiglu7_sm120_kernel<true, false, false><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp,
+          nullptr, nullptr, nullptr, nullptr, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(f_dim), static_cast<int>(k_dim), per_expert_ws);
+    }
   } else {
-    grouped_nvfp4_gate_up_swiglu7_sm120_kernel<false><<<grid, 128, 0, stream>>>(
-        aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp, rop, top,
-        static_cast<int>(expert_base), static_cast<int>(num_experts),
-        static_cast<int>(f_dim), static_cast<int>(k_dim), per_expert_ws);
+    if (swizzled_wsf) {
+      grouped_nvfp4_gate_up_swiglu7_sm120_kernel<false, true, false><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp,
+          nullptr, nullptr, nullptr, nullptr, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(f_dim), static_cast<int>(k_dim), per_expert_ws);
+    } else {
+      grouped_nvfp4_gate_up_swiglu7_sm120_kernel<false, false, false><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp,
+          nullptr, nullptr, nullptr, nullptr, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(f_dim), static_cast<int>(k_dim), per_expert_ws);
+    }
   }
   return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+grouped_nvfp4_gate_up_swiglu7_nvfp4_out(
+    torch::Tensor a_q0,
+    torch::Tensor a_sf0,
+    torch::Tensor a_q1,
+    torch::Tensor a_sf1,
+    torch::Tensor a_row_scale,
+    torch::Tensor w_q,
+    torch::Tensor w_sf,
+    torch::Tensor w_g_scale,
+    torch::Tensor row_offsets,
+    torch::Tensor tile_offsets,
+    int64_t expert_base,
+    int64_t num_experts,
+    int64_t f_dim,
+    int64_t k_dim,
+    int64_t max_tiles,
+    bool two_slice,
+    bool swizzled_wsf = false) {
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(a_q0));
+  TORCH_CHECK(get_cached_major(a_q0.get_device()) == 12,
+              "grouped_nvfp4_gate_up_swiglu7_nvfp4_out requires SM120");
+  TORCH_CHECK((k_dim % 128) == 0 && (f_dim % 64) == 0,
+              "Requires k_dim % 128 == 0 and f_dim % 64 == 0");
+  TORCH_CHECK(!swizzled_wsf || ((2 * f_dim) % 128) == 0,
+              "swizzled_wsf requires 2*f_dim % 128 == 0");
+
+  const int64_t M_tok = a_q0.size(0);
+  auto dev = a_q0.device();
+  auto opts_u8 = torch::TensorOptions().dtype(torch::kUInt8).device(dev);
+  auto out_q0 = torch::empty({M_tok, f_dim / 2}, opts_u8);
+  auto out_sf0 = torch::empty({M_tok, f_dim / 16}, opts_u8);
+  torch::Tensor out_q1, out_sf1;
+  if (two_slice) {
+    out_q1 = torch::empty({M_tok, f_dim / 2}, opts_u8);
+    out_sf1 = torch::empty({M_tok, f_dim / 16}, opts_u8);
+  } else {
+    out_q1 = torch::empty({0}, opts_u8);
+    out_sf1 = torch::empty({0}, opts_u8);
+  }
+  if (M_tok == 0 || max_tiles == 0) {
+    return std::make_tuple(out_q0, out_sf0, out_q1, out_sf1);
+  }
+
+  const bool per_expert_ws = (w_g_scale.numel() > 1);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid(static_cast<unsigned>(max_tiles), static_cast<unsigned>(f_dim / 64));
+
+  const uint8_t* aq0p = a_q0.data_ptr<uint8_t>();
+  const uint8_t* asf0p = reinterpret_cast<const uint8_t*>(a_sf0.data_ptr());
+  const uint8_t* aq1p = two_slice ? a_q1.data_ptr<uint8_t>() : nullptr;
+  const uint8_t* asf1p = two_slice ? reinterpret_cast<const uint8_t*>(a_sf1.data_ptr()) : nullptr;
+  const float* arsp = a_row_scale.data_ptr<float>();
+  const uint8_t* wqp = w_q.data_ptr<uint8_t>();
+  const uint8_t* wsfp = reinterpret_cast<const uint8_t*>(w_sf.data_ptr());
+  const float* wgsp = w_g_scale.data_ptr<float>();
+  uint8_t* oq0p = out_q0.data_ptr<uint8_t>();
+  uint8_t* osf0p = out_sf0.data_ptr<uint8_t>();
+  uint8_t* oq1p = two_slice ? out_q1.data_ptr<uint8_t>() : nullptr;
+  uint8_t* osf1p = two_slice ? out_sf1.data_ptr<uint8_t>() : nullptr;
+  const int32_t* rop = row_offsets.data_ptr<int32_t>();
+  const int32_t* top = tile_offsets.data_ptr<int32_t>();
+
+  if (two_slice) {
+    if (swizzled_wsf) {
+      grouped_nvfp4_gate_up_swiglu7_sm120_kernel<true, true, true><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, nullptr,
+          oq0p, osf0p, oq1p, osf1p, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(f_dim), static_cast<int>(k_dim), per_expert_ws);
+    } else {
+      grouped_nvfp4_gate_up_swiglu7_sm120_kernel<true, false, true><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, nullptr,
+          oq0p, osf0p, oq1p, osf1p, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(f_dim), static_cast<int>(k_dim), per_expert_ws);
+    }
+  } else {
+    if (swizzled_wsf) {
+      grouped_nvfp4_gate_up_swiglu7_sm120_kernel<false, true, true><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, nullptr,
+          oq0p, osf0p, oq1p, osf1p, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(f_dim), static_cast<int>(k_dim), per_expert_ws);
+    } else {
+      grouped_nvfp4_gate_up_swiglu7_sm120_kernel<false, false, true><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, nullptr,
+          oq0p, osf0p, oq1p, osf1p, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(f_dim), static_cast<int>(k_dim), per_expert_ws);
+    }
+  }
+  return std::make_tuple(out_q0, out_sf0, out_q1, out_sf1);
 }
 
 torch::Tensor grouped_nvfp4_down(
@@ -1869,16 +2245,19 @@ torch::Tensor grouped_nvfp4_down(
     int64_t d_dim,
     int64_t f_dim,
     int64_t max_tiles,
-    bool two_slice) {
+    bool two_slice,
+    bool swizzled_wsf = false) {
   const at::cuda::OptionalCUDAGuard device_guard(device_of(a_q0));
   TORCH_CHECK(get_cached_major(a_q0.get_device()) == 12, "grouped_nvfp4_down requires SM120");
   TORCH_CHECK((f_dim % 128) == 0 && (d_dim % 64) == 0, "Requires f_dim % 128 == 0 and d_dim % 64 == 0");
+  TORCH_CHECK(!swizzled_wsf || (d_dim % 128) == 0, "swizzled_wsf requires d_dim % 128 == 0");
 
   const int64_t M_tok = a_q0.size(0);
   auto out = torch::empty({M_tok, d_dim}, torch::TensorOptions().dtype(torch::kBFloat16).device(a_q0.device()));
   if (M_tok == 0 || max_tiles == 0) return out;
 
   const bool per_expert_ws = (w_g_scale.numel() > 1);
+  const bool per_row_as = (a_row_scale.numel() > 1);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   dim3 grid(static_cast<unsigned>(max_tiles), static_cast<unsigned>(d_dim / 64));
 
@@ -1895,15 +2274,29 @@ torch::Tensor grouped_nvfp4_down(
   const int32_t* top = tile_offsets.data_ptr<int32_t>();
 
   if (two_slice) {
-    grouped_nvfp4_down_sm120_kernel<true><<<grid, 128, 0, stream>>>(
-        aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp, rop, top,
-        static_cast<int>(expert_base), static_cast<int>(num_experts),
-        static_cast<int>(d_dim), static_cast<int>(f_dim), per_expert_ws);
+    if (swizzled_wsf) {
+      grouped_nvfp4_down_sm120_kernel<true, true><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(d_dim), static_cast<int>(f_dim), per_expert_ws, per_row_as);
+    } else {
+      grouped_nvfp4_down_sm120_kernel<true, false><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(d_dim), static_cast<int>(f_dim), per_expert_ws, per_row_as);
+    }
   } else {
-    grouped_nvfp4_down_sm120_kernel<false><<<grid, 128, 0, stream>>>(
-        aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp, rop, top,
-        static_cast<int>(expert_base), static_cast<int>(num_experts),
-        static_cast<int>(d_dim), static_cast<int>(f_dim), per_expert_ws);
+    if (swizzled_wsf) {
+      grouped_nvfp4_down_sm120_kernel<false, true><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(d_dim), static_cast<int>(f_dim), per_expert_ws, per_row_as);
+    } else {
+      grouped_nvfp4_down_sm120_kernel<false, false><<<grid, 128, 0, stream>>>(
+          aq0p, asf0p, aq1p, asf1p, arsp, wqp, wsfp, wgsp, outp, rop, top,
+          static_cast<int>(expert_base), static_cast<int>(num_experts),
+          static_cast<int>(d_dim), static_cast<int>(f_dim), per_expert_ws, per_row_as);
+    }
   }
   return out;
 }
@@ -2001,10 +2394,32 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Fast per-row FP8 E4M3 quantizer with optional fused 16-row tail zero-padding");
   m.def("quantize_act_nvfp4_b16", &quantize_act_nvfp4_b16,
         "Single-read dynamic SM120 NVFP4 block-16 E4M3 activation quantizer (1-slice & 2-slice)");
+  m.def("build_expert_tile_schedule_sm120", &build_expert_tile_schedule_sm120,
+        "Single-CTA warp-shuffle expert row/tile schedule builder for SM120 grouped NVFP4");
   m.def("grouped_nvfp4_gate_up_swiglu7", &grouped_nvfp4_gate_up_swiglu7,
-        "Blackwell SM120 Native mxf4nvf4 Tensor Core Grouped Gate+Up + Fused SwiGLU7");
+        "Blackwell SM120 Native mxf4nvf4 Tensor Core Grouped Gate+Up + Fused SwiGLU7",
+        py::arg("a_q0"), py::arg("a_sf0"), py::arg("a_q1"), py::arg("a_sf1"),
+        py::arg("a_row_scale"), py::arg("w_q"), py::arg("w_sf"), py::arg("w_g_scale"),
+        py::arg("row_offsets"), py::arg("tile_offsets"),
+        py::arg("expert_base"), py::arg("num_experts"),
+        py::arg("f_dim"), py::arg("k_dim"), py::arg("max_tiles"),
+        py::arg("two_slice"), py::arg("swizzled_wsf") = false);
+  m.def("grouped_nvfp4_gate_up_swiglu7_nvfp4_out", &grouped_nvfp4_gate_up_swiglu7_nvfp4_out,
+        "Blackwell SM120 Native mxf4nvf4 Grouped Gate+Up + Fused SwiGLU7 -> Direct NVFP4 Epilogue (zero BF16 hid)",
+        py::arg("a_q0"), py::arg("a_sf0"), py::arg("a_q1"), py::arg("a_sf1"),
+        py::arg("a_row_scale"), py::arg("w_q"), py::arg("w_sf"), py::arg("w_g_scale"),
+        py::arg("row_offsets"), py::arg("tile_offsets"),
+        py::arg("expert_base"), py::arg("num_experts"),
+        py::arg("f_dim"), py::arg("k_dim"), py::arg("max_tiles"),
+        py::arg("two_slice"), py::arg("swizzled_wsf") = false);
   m.def("grouped_nvfp4_down", &grouped_nvfp4_down,
-        "Blackwell SM120 Native mxf4nvf4 Tensor Core Grouped Down GEMM");
+        "Blackwell SM120 Native mxf4nvf4 Tensor Core Grouped Down GEMM",
+        py::arg("a_q0"), py::arg("a_sf0"), py::arg("a_q1"), py::arg("a_sf1"),
+        py::arg("a_row_scale"), py::arg("w_q"), py::arg("w_sf"), py::arg("w_g_scale"),
+        py::arg("row_offsets"), py::arg("tile_offsets"),
+        py::arg("expert_base"), py::arg("num_experts"),
+        py::arg("d_dim"), py::arg("f_dim"), py::arg("max_tiles"),
+        py::arg("two_slice"), py::arg("swizzled_wsf") = false);
   m.def("fp8_linear_w8a16_512b", &fp8_linear_w8a16_512b,
         "Blackwell SM120 512B-Coalesced L2::256B Native-BF16-MMA FP8 W8A16 Linear (M=1..32)");
 }
