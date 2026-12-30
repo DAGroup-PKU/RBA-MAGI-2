@@ -31,6 +31,8 @@ from inference.backends import (
     FA4_REBALANCE_MODES,
     HOPPER_TIERS,
     KERNEL_BACKENDS,
+    PRO6000_CACHE_MODES,
+    PRO6000_SPARSE_MODES,
     QUANT_MODES,
     SPARSE_MODES,
     BackendOptions,
@@ -128,6 +130,18 @@ def parse_args():
         help="Local NVMe directory for staging online-packed shards when --dram-mode nvme_64g is used without offline NVFP4.",
     )
     p.add_argument(
+        "--pro6000-sparse",
+        choices=list(PRO6000_SPARSE_MODES),
+        default=os.environ.get("MAGI2_PRO6000_SPARSE", "off"),
+        help="Single-card PRO 6000 optional deterministic sparse attention: off (default, lossless Dense NVFP4) or d20.",
+    )
+    p.add_argument(
+        "--pro6000-step-cache",
+        choices=list(PRO6000_CACHE_MODES),
+        default=os.environ.get("MAGI2_PRO6000_CACHE", "off"),
+        help="Single-card PRO 6000 optional step interval cache: off (default, lossless Dense NVFP4) or s8.",
+    )
+    p.add_argument(
         "--resident-moe-layers",
         type=int,
         default=None,
@@ -193,6 +207,8 @@ def main():
         b300_preset=args.b300_preset,
         b300_step_cache=args.b300_step_cache,
         b300_fa4_rebalance=args.b300_fa4_rebalance,
+        pro6000_sparse=args.pro6000_sparse,
+        pro6000_step_cache=args.pro6000_step_cache,
         hopper_tier=args.hopper_tier,
         nvfp4_model_path=args.nvfp4_model_path,
         nvme_cache_dir=args.nvme_cache_dir,

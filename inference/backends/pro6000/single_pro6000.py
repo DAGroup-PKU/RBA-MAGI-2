@@ -1223,6 +1223,8 @@ class SingleCardPro6000Pipeline:
         nvfp4_model_path: Optional[str] = None,
         nvme_cache_dir: Optional[str] = None,
         resident: Optional[int] = None,
+        sparse_mode: str = "off",
+        step_cache: str = "off",
     ) -> None:
         self.config = config
         self.ec = config.evaluation_config
@@ -1231,6 +1233,14 @@ class SingleCardPro6000Pipeline:
         self.nvfp4_model_path = nvfp4_model_path
         self.nvme_cache_dir = nvme_cache_dir
         self.resident = resident
+        norm_sp = (sparse_mode or "off").strip().lower()
+        norm_ca = (step_cache or "off").strip().lower()
+        if norm_sp not in ("off", "none", "0", "false", "d20"):
+            raise ValueError(f"Unsupported single-card PRO 6000 sparse_mode={sparse_mode!r}; expected 'off' or 'd20'")
+        if norm_ca not in ("off", "none", "0", "false", "s8"):
+            raise ValueError(f"Unsupported single-card PRO 6000 step_cache={step_cache!r}; expected 'off' or 's8'")
+        self.sparse_d20 = norm_sp == "d20"
+        self.step_cache = "s8" if norm_ca == "s8" else "off"
 
         avail_gib = _host_mem_available_gib()
         resolved = ("in_memory" if avail_gib >= 260.0 else "nvme_64g") if dram_mode == "auto" else dram_mode
@@ -1322,17 +1332,52 @@ class SingleCardPro6000Pipeline:
             refs=refs,
             device=dev,
         )
-        print_rank_0(f"[pro6000-1gpu:{engine.dram_mode}] {width}x{height} @ {request.fps:g}fps ({seq.valid} tokens)")
-        video, audio = denoise(
-            engine.model,
-            seq,
-            video=sample_noise((1, ec.z_dim, *grid), seed=request.seed, stream="base_video", device=dev)[0],
-            audio=sample_noise((1, A, 64), seed=request.seed, stream="base_audio", device=dev)[0],
-            first_frame=None if cond["first_frame"] is None else cond["first_frame"].to(dev),
-            steps=ec.num_inference_steps,
-            video_shift=ec.shift,
-            audio_shift=ec.audio_shift,
-        )
+        mode_suffix = ""
+        if self.sparse_d20 or self.step_cache != "off":
+            parts = []
+            if self.sparse_d20:
+                parts.append("sparse=d20")
+            if self.step_cache != "off":
+                parts.append(f"cache={self.step_cache}")
+            mode_suffix = " [" + ", ".join(parts) + "]"
+        print_rank_0(f"[pro6000-1gpu:{engine.dram_mode}{mode_suffix}] {width}x{height} @ {request.fps:g}fps ({seq.valid} tokens)")
+        v_noise = sample_noise((1, ec.z_dim, *grid), seed=request.seed, stream="base_video", device=dev)[0]
+        a_noise = sample_noise((1, A, 64), seed=request.seed, stream="base_audio", device=dev)[0]
+        ff = None if cond["first_frame"] is None else cond["first_frame"].to(dev)
+        if self.sparse_d20 or self.step_cache != "off":
+            from .sm120_sparse_s8 import pro6000_sparse_s8_context
+
+            with pro6000_sparse_s8_context(
+                m,
+                engine.model,
+                seq,
+                sparse_d20=self.sparse_d20,
+                cache_mode=self.step_cache,
+                video_shift=ec.shift,
+                audio_shift=ec.audio_shift,
+                steps=ec.num_inference_steps,
+            ):
+                video, audio = denoise(
+                    engine.model,
+                    seq,
+                    video=v_noise,
+                    audio=a_noise,
+                    first_frame=ff,
+                    steps=ec.num_inference_steps,
+                    video_shift=ec.shift,
+                    audio_shift=ec.audio_shift,
+                )
+        else:
+            video, audio = denoise(
+                engine.model,
+                seq,
+                video=v_noise,
+                audio=a_noise,
+                first_frame=ff,
+                steps=ec.num_inference_steps,
+                video_shift=ec.shift,
+                audio_shift=ec.audio_shift,
+            )
         del seq
         return video.cpu(), audio.cpu()
 

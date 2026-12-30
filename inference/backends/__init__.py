@@ -48,6 +48,8 @@ DRAM_MODES = ("auto", "in_memory", "nvme_64g")
 QUANT_MODES = ("auto", "nvfp4", "fp8", "w4", "w4a16", "bf16")
 HOPPER_TIERS = ("auto", "bf16_native", "bf16_8g", "fp8_8g", "fp8_4g", "w4_2g", "extreme_1g")
 SPARSE_MODES = ("auto", "protect", "late384", "last2", "off")
+PRO6000_SPARSE_MODES = ("off", "d20")
+PRO6000_CACHE_MODES = ("off", "s8")
 FA4_REBALANCE_MODES = ("v5", "v4", "off")
 
 # Searched & AGY-optimized B300 (SM103) fast inference configuration:
@@ -115,6 +117,8 @@ class BackendOptions:
     b300_preset: str = "stack9"
     b300_step_cache: str = "agy_hybrid"
     b300_fa4_rebalance: str = "v5"
+    pro6000_sparse: str = "off"
+    pro6000_step_cache: str = "off"
     hopper_tier: str = "auto"
     nvfp4_model_path: Optional[str] = None
     nvme_cache_dir: Optional[str] = None
@@ -549,6 +553,8 @@ def build_pipeline(config: Magi2Config, device: torch.device, opts: BackendOptio
                 nvfp4_model_path=opts.nvfp4_model_path,
                 nvme_cache_dir=opts.nvme_cache_dir,
                 resident=opts.resident_moe_layers,
+                sparse_mode=opts.pro6000_sparse,
+                step_cache=opts.pro6000_step_cache,
             )
         return Pro6000MultiGPUPipeline(config, device, opts)
 
