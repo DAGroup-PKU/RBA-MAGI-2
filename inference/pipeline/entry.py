@@ -101,7 +101,12 @@ def parse_args():
         "--sparse",
         choices=list(SPARSE_MODES),
         default=os.environ.get("MAGI2_SPARSE_MODE", "auto"),
-        help="B300 block-sparse attention overlay: auto (S8 + Protect for supported SM103 T2V), protect, late384, last2, or off.",
+        help=(
+            "B300 sparse attention overlay: auto (default S8 + protect for supported SM103 T2V), "
+            "token_fast / token_sm103 / token_balanced / token_hifi / token_ultrafast / token_gather "
+            "(SM103 token-level scoring + 256x64 block-sparse FA4 + 512-key coarse centroid tail), "
+            "protect, late384, last2, or off."
+        ),
     )
     p.add_argument(
         "--b300-preset",

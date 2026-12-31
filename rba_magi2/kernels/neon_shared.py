@@ -17,18 +17,18 @@ from torch.nn.functional import grouped_mm
 @triton.jit
 def _dispatch(X, Peers, rank, S:tl.constexpr):
     # [local token, target rank, 2*512] -> peer[source rank, local token, 2*512]
-    i = tl.program_id(0)
+    i = tl.program_id(0).to(tl.int64)
     peer = i % 8
     row = i // 8
     dst = tl.load(Peers + peer).to(tl.pointer_type(tl.bfloat16))
     dst = tl.multiple_of(dst, 16)
     j = tl.arange(0,1024)
-    tl.store(dst + (rank*S+row)*1024 + j, tl.load(X + i*1024 + j))
+    tl.store(dst + (tl.cast(rank, tl.int64)*S+row)*1024 + j, tl.load(X + i*1024 + j))
 
 @triton.jit
 def _reduce_send(X, Inv, P, Peers, rank, S:tl.constexpr):
     # Interleave destinations, keeping the two heads of each token distinct.
-    block = tl.program_id(0)
+    block = tl.program_id(0).to(tl.int64)
     peer = (block // 2) % 8
     r = block // 16
     h = block % 2
@@ -36,14 +36,14 @@ def _reduce_send(X, Inv, P, Peers, rank, S:tl.constexpr):
     j = tl.arange(0,512)
     acc = tl.full((512,),0.,tl.float32)
     for k in tl.static_range(8):
-        row = tl.load(Inv+t*8+k)
+        row = tl.load(Inv+t*8+k).to(tl.int64)
         p = tl.load(P+t*8+k)
         v = tl.load(X+row*512+j).to(tl.float32)
         acc = acc + v*p
     dst = tl.load(Peers + peer).to(tl.pointer_type(tl.bfloat16))
     dst = tl.multiple_of(dst, 16)
     # Directly populate the row-major input of the owner's merge_linear.
-    tl.store(dst + 8*S*1024 + ((r*8+rank)*2+h)*512+j, acc)
+    tl.store(dst + tl.cast(8, tl.int64)*S*1024 + ((r*8+rank)*2+h)*512+j, acc)
 
 class Exchange:
     def __init__(self, x, s):

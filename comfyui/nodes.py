@@ -84,7 +84,7 @@ class RBAMagi2ConfigNode:
                     list(SPARSE_MODES),
                     {
                         "default": "auto",
-                        "tooltip": "B300 block-sparse attention overlay: auto / protect (T2V), late384, last2, or off (auto-disabled for I2V/R2V).",
+                        "tooltip": "B300 sparse attention overlay: auto / protect / token_fast / token_balanced / token_hifi (T2V), late384, last2, or off (auto-disabled for I2V/R2V).",
                     },
                 ),
                 "b300_fa4_rebalance": (

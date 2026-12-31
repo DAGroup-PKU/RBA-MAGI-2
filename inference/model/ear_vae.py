@@ -248,8 +248,9 @@ class Attention(nn.Module):
         q = apply_rotary_pos_emb(q.to(torch.float32), freqs).to(dtype)
         k = apply_rotary_pos_emb(k.to(torch.float32), freqs).to(dtype)
 
-        # FlashAttention takes fp16 / bf16 inputs; fall back to PyTorch native SDPA when flash_attn is absent.
-        if flash_attn_func is not None:
+        # FlashAttention-2 takes fp16/bf16 on SM80/SM90; on SM100+ (Blackwell) or without FA2, use PyTorch SDPA.
+        use_fa2 = flash_attn_func is not None and (not q.is_cuda or torch.cuda.get_device_capability(q.device)[0] < 10)
+        if use_fa2:
             q, k, v = (rearrange(t, "b h n d -> b n h d").to(torch.float16) for t in (q, k, v))
             out = flash_attn_func(q, k, v).to(dtype=x.dtype)
             return self.to_out(rearrange(out, "b n h d -> b n (h d)"))
