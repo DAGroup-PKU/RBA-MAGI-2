@@ -100,7 +100,7 @@ These settings belong to the local integration. The probe measured the first thr
 
 ## Full renders on the original single-drive layout
 
-These seven runs predate the storage split. Each used three reference images, 12.5 fps and seed 42. A–C each used identical conditioning within their 10/16-step pair. D was a separate continuous shot at **848×480** with 377 frames (30.16 s). It establishes one working duration at that resolution. We have no 30-second 720p result.
+These seven runs predate the storage split. Each used three reference images, 12.5 fps and seed 42. A–C each used identical conditioning within their 10/16-step pair. D was a separate continuous shot at **848×480** with 377 frames (30.16 s). It establishes one working duration at that resolution. We have no completed 30-second 720p render.
 
 | Clip | Size | Frames | Positions | Steps | Feature cache | Encode (s) | Sample (s) | Decode (s) | Total (s) | Mean step 3 onward (s) |
 |---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|
@@ -120,6 +120,24 @@ Stage wall times include process startup and cache checks. Use the sample column
 - BF16 expert-parallel exchange in groups of 4 + 4 matched the eight-head path bitwise at 1, 127 and 2,051 positions. For layer 2, all 16 W4A16 heads matched full reads bitwise on synthetic activations during cache fill, hit and reload after eviction.
 - Grouped sequence parallelism matched the ungrouped SageAttention 3 path bitwise in four local checks, including 64,212 positions per rank. These checks address the local execution paths. They do not establish perceptual parity with BF16 model weights.
 - The deployed two-file layout passed 133 local tests and two subtests. A separate **three-step schedule** reached audio and video latents on both drives, with step times of 71.7, 66.7 and 63.9 s. This smoke test had different timesteps from the six-step schedule above. No full paired dual-drive render was measured.
+
+### Long sequences on two GPUs
+
+We tested the [64-bit mHC output indexing change in LightX2V #1875](https://github.com/ModelTC/LightX2V/pull/1875) on the split drives after the storage comparison. MAGI-2 Base stores `4 × 6,144` elements per position. The first length that exceeds the signed 32-bit offset range is **87,382 positions per rank** (`floor(2^31 / 24,576) + 1`). Count the full packed sequence, including audio, text, references and padding.
+
+We applied the one-line change to widen the token index before multiplication, then removed the old length check in our local sampler. We also reused the 16,384-position projection chunks for long text-only requests. SageAttention 3, W4A16 and BF16 communication stayed the same.
+
+At 1280×720, 12.5 fps and seed 42, a 10-second, two-image replay (62,047 positions per rank, 10 steps) matched the original video and audio latents and aggregate routing counts exactly. Both runs peaked at **24.76 GiB of PyTorch allocations per GPU** with 28 resident heads per rank. The highest sampled device usage was 29.92 GiB in both runs.
+
+For longer requests we set `steps=1`, which disables expert residency in this loader. Each check used the same resolution, frame rate and seed. We stopped before decoding.
+
+| Target | Images | Positions per rank | Denoising result | Peak PyTorch allocation per GPU |
+|---|---:|---:|---|---:|
+| 15 s | 2 | 90,958 | All 40 layers completed | 16.76 GiB |
+| 20 s | 0 | 115,644 | All 40 layers completed | 20.42 GiB |
+| 30 s | 2 | 175,881 | CUDA ran out of memory in the first MoE layer | — |
+
+At 175,881 positions, both in-place and separate-output mHC calls matched an 8,192-position chunked reference exactly. The full model failed when launching `_ranked_up_swiglu_kernel` on both ranks. The one-step memory readings exclude resident heads, so compare them separately from the 10-step replay.
 
 ### Earlier experiments
 
