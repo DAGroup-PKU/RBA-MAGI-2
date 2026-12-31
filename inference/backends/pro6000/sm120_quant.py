@@ -22,6 +22,8 @@ from 16K tokens up to `L = 226,000+` tokens (10s 720p 25fps) with ZERO CPU offlo
 
 from __future__ import annotations
 
+from ...utils.tensor_version import tensor_version
+
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
@@ -1714,7 +1716,7 @@ def _install_audio_range_tracker(m: Any, model: nn.Module) -> None:
         if L == 0 or (L % ws) != 0:
             mod._rba_active_audio_ranges = None
             return
-        cache_key = (L, modality.data_ptr(), modality._version, ws)
+        cache_key = (L, modality.data_ptr(), tensor_version(modality), ws)
         cached = getattr(mod, "_rba_audio_ranges_cache", None)
         if cached is not None and cached[0] == cache_key and cached[1]() is modality:
             mod._rba_active_audio_ranges = cached[2]

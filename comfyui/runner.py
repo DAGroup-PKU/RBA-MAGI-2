@@ -43,7 +43,7 @@ B300_STEP_CACHES = ("agy_hybrid", "agy_hybrid_v070", "agy_hybrid_f1b1", "s8_lega
 SPARSE_MODES = ("auto", "protect", "late384", "last2", "off")
 FA4_REBALANCE_MODES = ("v5", "v4", "off")
 VIDEO_DECODERS = ("turbo", "wan")
-RESOLUTIONS = ("720p", "540p")
+RESOLUTIONS = ("720p", "540p", "848x480")
 ASPECT_RATIOS = ("16:9", "9:16", "4:3", "3:4", "1:1", "21:9")
 FRAME_RATE_STRINGS = ("25.0", "12.5")
 EXECUTION_MODES = ("auto", "in_process", "torchrun_subprocess")
@@ -458,6 +458,8 @@ def _pipeline_cache_key(config: dict[str, Any], sparse_mode: str) -> tuple[Any, 
         sparse_mode,
         str(config.get("b300_step_cache", "agy_hybrid")),
         str(config.get("b300_fa4_rebalance", "v5")),
+        str(os.environ.get("MAGI2_PRO6000_SPARSE", "off")),
+        str(os.environ.get("MAGI2_PRO6000_CACHE", "off")),
         str(config.get("video_decoder", "turbo")),
         str(config.get("nvfp4_model_path") or ""),
         str(config.get("nvme_cache_dir") or ""),
@@ -526,6 +528,8 @@ def _run_in_process(
                 sparse_mode=sparse_mode,
                 b300_step_cache=str(config.get("b300_step_cache", "agy_hybrid")),
                 b300_fa4_rebalance=str(config.get("b300_fa4_rebalance", "v5")),
+                pro6000_sparse=(os.environ.get("MAGI2_PRO6000_SPARSE", "off").strip().lower() or "off"),
+                pro6000_step_cache=(os.environ.get("MAGI2_PRO6000_CACHE", "off").strip().lower() or "off"),
                 hopper_tier=str(config.get("hopper_tier", "auto")),
                 nvfp4_model_path=str(config.get("nvfp4_model_path") or "").strip() or None,
                 nvme_cache_dir=str(config.get("nvme_cache_dir") or "").strip() or None,

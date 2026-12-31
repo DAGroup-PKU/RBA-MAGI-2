@@ -795,8 +795,15 @@ class SingleCardNVFP4Engine:
             # safely below 54 GiB VmRSS on 64 GiB workstations while 100% hiding NVMe latency.
             max_cache_gib = min(26.0 - ring_gib, max(0.0, avail_host_gib - 22.0 - ring_gib))
             auto_hc = min(36 - self.resident, max(0, math.floor(max_cache_gib / 6.75)))
+            env_gb = os.environ.get("MAGI2_HOST_CACHE_GB", "").strip()
             env_hc = os.environ.get("MAGI2_HOST_CACHE_LAYERS", "").strip()
-            self.host_cache_layers = min(36 - self.resident, max(0, int(env_hc))) if env_hc else auto_hc
+            if env_gb:
+                gb_budget = max(0.0, float(env_gb))
+                self.host_cache_layers = min(36 - self.resident, max(0, math.floor(gb_budget / 6.75)))
+            elif env_hc:
+                self.host_cache_layers = min(36 - self.resident, max(0, int(env_hc)))
+            else:
+                self.host_cache_layers = auto_hc
         else:
             self.host_cache_layers = 0
             req_host_gib = (36 - self.resident) * 6.75 + 16.0

@@ -26,6 +26,8 @@ Drop-in SM120 (`sm_120a`, RTX PRO 6000 96GB GDDR7) acceleration plugin automatic
 
 from __future__ import annotations
 
+from ...utils.tensor_version import tensor_version
+
 import fcntl
 import hashlib
 import math
@@ -366,7 +368,7 @@ def _decompose_3slice_rowmajor(w_f32: torch.Tensor) -> tuple[torch.Tensor, torch
 def _get_mhc_3slice_rowmajor(mod) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     w = mod.proj.weight
     M_mod, out_f, in_f = mod.proj.num_modality, mod.proj.out_features, mod.proj.in_features
-    key = (w.data_ptr(), w._version, M_mod, out_f, in_f)
+    key = (w.data_ptr(), tensor_version(w), M_mod, out_f, in_f)
     cached = getattr(mod, "_sm120_am_mhc_rm3", None)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -378,7 +380,7 @@ def _get_mhc_3slice_rowmajor(mod) -> tuple[torch.Tensor, torch.Tensor, torch.Ten
 def _get_linear_g_3slice_rowmajor(gl) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     w = gl.weight
     M_mod, out_f, in_f = gl.num_modality, gl.out_features, gl.in_features
-    key = (w.data_ptr(), w._version, M_mod, out_f, in_f)
+    key = (w.data_ptr(), tensor_version(w), M_mod, out_f, in_f)
     cached = getattr(gl, "_sm120_am_lg_rm3", None)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -390,7 +392,7 @@ def _get_linear_g_3slice_rowmajor(gl) -> tuple[torch.Tensor, torch.Tensor, torch
 def _get_linear_g_3slice_colmajor(gl) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     w0, w1, w2 = _get_linear_g_3slice_rowmajor(gl)
     w = gl.weight
-    key = (w.data_ptr(), w._version, gl.num_modality)
+    key = (w.data_ptr(), tensor_version(w), gl.num_modality)
     cached = getattr(gl, "_sm120_am_lg_cm3", None)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -966,7 +968,7 @@ def make_w2_attention_with_sinks(bf16_mod):
 def _f32_contig_param(owner: Any, cache_attr: str, t: torch.Tensor) -> torch.Tensor:
     if t.dtype == torch.float32 and t.is_contiguous():
         return t
-    key = (t.data_ptr(), t._version)
+    key = (t.data_ptr(), tensor_version(t))
     cached = getattr(owner, cache_attr, None)
     if cached is not None and cached[0] == key:
         return cached[1]

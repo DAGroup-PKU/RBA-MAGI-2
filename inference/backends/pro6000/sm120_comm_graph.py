@@ -27,6 +27,8 @@ Designed for 8x NVIDIA RTX PRO 6000 Blackwell (`sm_120a`, 96GB GDDR7, dual-socke
 
 from __future__ import annotations
 
+from ...utils.tensor_version import tensor_version
+
 from collections import OrderedDict
 import os
 import threading
@@ -232,11 +234,11 @@ class _DeviceCommGraphState:
         key = (
             id(mlp_mod),
             pn_w.data_ptr(),
-            pn_w._version,
+            tensor_version(pn_w),
             gu_w.data_ptr(),
-            gu_w._version,
+            tensor_version(gu_w),
             dn_w.data_ptr(),
-            dn_w._version,
+            tensor_version(dn_w),
         )
         g = self.mlp_graphs.get(key)
         assert self.cg_x_in is not None and self.cg_out is not None
@@ -293,8 +295,8 @@ class _DeviceCommGraphState:
         mgu_w = moe_layer.modality_gate_up_proj.weight
         mdn_w = moe_layer.modality_down_proj.weight
 
-        s_key = (id(moe_layer), sgu_w.data_ptr(), sgu_w._version, sdn_w.data_ptr(), sdn_w._version)
-        m_key = (id(moe_layer), mgu_w.data_ptr(), mgu_w._version, mdn_w.data_ptr(), mdn_w._version)
+        s_key = (id(moe_layer), sgu_w.data_ptr(), tensor_version(sgu_w), sdn_w.data_ptr(), tensor_version(sdn_w))
+        m_key = (id(moe_layer), mgu_w.data_ptr(), tensor_version(mgu_w), mdn_w.data_ptr(), tensor_version(mdn_w))
 
         g_shared = self.moe_shared_graphs.get(s_key)
         g_mod = self.moe_mod_graphs.get(m_key)
@@ -404,7 +406,7 @@ def clear_all_comm_graph_states() -> None:
 
 def _get_local_sinks(attn_mod: nn.Module, ws: int, r: int) -> torch.Tensor:
     s = attn_mod.sinks
-    key = (s.data_ptr(), s._version, ws, r)
+    key = (s.data_ptr(), tensor_version(s), ws, r)
     cached = getattr(attn_mod, "_sm120_cg_sinks_cache", None)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -936,18 +938,18 @@ def install_override(m: Any, bf16_mod: Any) -> None:
             end,
             valid,
             coords.data_ptr(),
-            coords._version,
+            tensor_version(coords),
             tuple(coords.shape),
             modality.data_ptr(),
-            modality._version,
+            tensor_version(modality),
             tuple(modality.shape),
             text.data_ptr(),
-            text._version,
+            tensor_version(text),
             tuple(text.shape),
             te_w.data_ptr(),
-            te_w._version,
+            tensor_version(te_w),
             0 if te_b is None else te_b.data_ptr(),
-            0 if te_b is None else te_b._version,
+            0 if te_b is None else tensor_version(te_b),
         )
 
         hit = False
