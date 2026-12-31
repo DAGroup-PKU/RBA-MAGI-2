@@ -36,31 +36,47 @@ def budget(video):
     return {k: x + weight * (b[k] - x) for k, x in a.items()}
 
 
+TOKEN_MODES = ("token_sm103", "token_hifi", "token_balanced", "token_fast", "token_ultrafast", "token_gather")
+
+
 def resolve_mode(mode, seq, fps, steps, preset, world, capability):
+    if mode in TOKEN_MODES:
+        supported = (
+            capability == (10, 3) and world == 8 and steps == 16 and preset == "stack9"
+            and seq.V == prod(seq.grid) and seq.A > 0 and seq.valid > seq.V + seq.A
+            and seq.total % world == 0 and 0 <= seq.total - seq.valid < world
+            and seq.V >= 128 * 4 and seq.valid <= 4096 * 128
+        )
+        if not supported:
+            raise ValueError(
+                f"{mode} requires 8 SM103 GPUs, stack9, 16 T2V steps, "
+                "at least 512 video positions and at most 524288 valid positions"
+            )
+        return mode
     if mode not in ("auto", "protect"):
         return mode
     if capability != (10, 3) and mode == "auto":
         return "late384" if capability == (10, 0) else "off"
-    # The selector packs at most 2048 128-key blocks. Tiny video partitions
-    # cannot initialize the K clustering or form a useful sparse selection.
+    # The selector packs up to 4096 128-key blocks (up to 524,288 valid positions, covering 15s/20s).
+    # Tiny video partitions cannot initialize the K clustering or form a useful sparse selection.
     supported = (
         capability == (10, 3) and world == 8 and steps == 16 and preset == "stack9"
         and seq.V == prod(seq.grid) and seq.A > 0 and seq.valid > seq.V + seq.A
         and seq.total % world == 0 and 0 <= seq.total - seq.valid < world
-        and seq.V >= 128 * 2 and seq.valid <= 2048 * 128
+        and seq.V >= 128 * 2 and seq.valid <= 4096 * 128
     )
     if not supported and mode == "protect":
         raise ValueError("Protect requires 8 SM103 GPUs, stack9, 16 T2V steps, "
-                         "at least 256 video positions and at most 262144 valid positions")
+                         "at least 256 video positions and at most 524288 valid positions")
     return "protect" if supported else "off"
 
 
 @contextmanager
 def _neon(owner, seq, *, prealloc_buffer: bool = False):
     # Keep the normal stack9 path for the short kernels' row range. For
-    # larger sequences, reuse a single workspace only if its size matches.
+    # larger sequences (10s & 15s, up to 65535 rows/rank), reuse a single workspace.
     rows = seq.total // 8
-    if rows <= 12288 or rows >= 32768:
+    if rows <= 12288 or rows >= 65536:
         yield None
         return
     import torch
@@ -102,6 +118,31 @@ def s8_scope(owner, seq, plan, cache_stats, mode, spec, *, fa4_rebalancer=None):
     from magi_cache.sharded_hybrid import HybridPlan, agy_hybrid_cached
 
     is_hybrid = isinstance(plan, HybridPlan)
+    if mode in TOKEN_MODES:
+        from magi_sparse.sm103_token import load_config, sm103_token_overlay
+        if is_hybrid:
+            if plan.skip != SKIP or not (0 <= plan.front <= 2 and 0 <= plan.back <= 2):
+                raise ValueError(f"{mode} requires the S8 skip schedule with 0 <= front, back <= 2")
+        elif (plan.skip, plan.front, plan.back, plan.order, plan.gain, plan.feedback) != (SKIP, 2, 2, 1, .65, .7):
+            raise ValueError(f"{mode} requires the S8 plan")
+        if len(owner.model.block.layers) != 40:
+            raise ValueError(f"{mode} requires 40 transformer layers")
+        cfg = load_config(mode)
+        stats = {}
+        with _neon(owner, seq, prealloc_buffer=(fa4_rebalancer is not None)) as impl:
+            cache_cm = (
+                agy_hybrid_cached(owner.model, seq, 16, plan, stats=cache_stats, fa4_rebalancer=fa4_rebalancer)
+                if is_hybrid
+                else cached(owner.model, seq, 16, plan, stats=cache_stats)
+            )
+            with cache_cm:
+                with sm103_token_overlay(owner.model, seq, cfg, stats, front=plan.front):
+                    yield stats
+            if (cache_stats.get("cache_dit_hits") != list(SKIP)
+                    or (impl is not None and impl.n != 36 * (16 - len(SKIP)))):
+                raise RuntimeError(f"Incomplete S8 + {mode} execution")
+            stats.update(neon_long_calls=impl.n if impl else 0)
+        return
     if mode != "protect":
         from magi_sparse import activate
         cache_cm = (

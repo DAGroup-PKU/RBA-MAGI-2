@@ -64,7 +64,7 @@ def _pack(Code,T,Scan,Cnt,Idx,Mask,K:tl.constexpr,NK:tl.constexpr,W:tl.constexpr
 def choose(x,bias,nk,d,*,variable=True):
     h,m,k=x.shape
     width=triton.next_power_of_2(nk)
-    assert h==64 and k<=nk<=2048 and x.is_contiguous()
+    assert h==64 and k<=nk<=4096 and x.is_contiguous()
     target=max(2,round(nk*d)-(nk-k))
     # The 0.15 floor can't be met by an 8 or 12 percent mean.
     lo=max(1,min(round(.15*k),int(.70*target)))

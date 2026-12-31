@@ -177,9 +177,9 @@ def binding_test():
 
     owner=NS(model=nn.ModuleList([MoE() for _ in range(36)]),_b300_long=None)
     with patch.object(m,'MoELayer',MoE),patch.object(neon_long,'OptIn',FakeImpl):
-        for valid in (94701,228156,163331,163331,95000,262144):
+        for valid in (94701,228156,163331,163331,95000,262144,343680):
             seq=NS(total=8*((valid+7)//8),valid=valid)
-            active=12288 < seq.total//8 < 32768
+            active=12288 < seq.total//8 < 65536
             with protect._neon(owner,seq) as impl:
                 assert (impl is not None)==active
                 if active:

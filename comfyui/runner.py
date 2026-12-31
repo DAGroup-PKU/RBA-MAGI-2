@@ -40,7 +40,19 @@ DRAM_MODES = ("auto", "in_memory", "nvme_64g")
 QUANT_MODES = ("auto", "nvfp4", "fp8", "w4", "bf16")
 HOPPER_TIERS = ("auto", "fp8_8g", "fp8_4g", "w4_2g", "extreme_1g", "bf16_8g", "bf16_native")
 B300_STEP_CACHES = ("agy_hybrid", "agy_hybrid_v070", "agy_hybrid_f1b1", "s8_legacy", "dense")
-SPARSE_MODES = ("auto", "protect", "late384", "last2", "off")
+SPARSE_MODES = (
+    "auto",
+    "protect",
+    "token_sm103",
+    "token_hifi",
+    "token_balanced",
+    "token_fast",
+    "token_ultrafast",
+    "token_gather",
+    "late384",
+    "last2",
+    "off",
+)
 FA4_REBALANCE_MODES = ("v5", "v4", "off")
 VIDEO_DECODERS = ("turbo", "wan")
 RESOLUTIONS = ("720p", "540p")
@@ -103,8 +115,8 @@ def sanitize_filename_prefix(prefix: str) -> str:
 
 
 def normalize_sparse_mode(kernel_backend: str, sparse_mode: str, has_image_or_refs: bool) -> str:
-    """Avoid incompatible B300 Protect104 mode when I2V or R2V inputs are present."""
-    if has_image_or_refs and sparse_mode == "protect":
+    """Disable T2V-only B300 sparse modes when I2V or R2V inputs are present."""
+    if has_image_or_refs and (sparse_mode == "protect" or sparse_mode.startswith("token_")):
         return "off"
     if has_image_or_refs and sparse_mode == "auto" and kernel_backend == "b300":
         return "off"

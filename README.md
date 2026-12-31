@@ -21,7 +21,7 @@ Select the hardware backend via `--kernel-backend {auto,b300,pro6000,hopper,upst
 
 | Backend | Hardware | Key Accelerations | Memory Footprint |
 | --- | --- | --- | --- |
-| **`b300`** | 8× NVIDIA B300 (SM103) / B200 (SM100) | B300 uses BF16 `stack9` + dynamic-row `mhc9_exact` + split-KV/Q + optional `quack` 2-CTA/TMA-Gather MoE + **AGY-Hybrid-ShardedKV** (`F0B0`, 1/8 sharded KV, zero `cache-dit`) + **SparseEngine Protect104** + **AGY v5** bit-exact FA4 load balancing for 16-step T2V. B200 retains legacy policy. | `~173.4 GiB/GPU` (`-30.1 GiB` vs replicated KV) |
+| **`b300`** | 8× NVIDIA B300 (SM103) / B200 (SM100) | B300 uses BF16 `stack9` + dynamic-row `mhc9_exact` + split-KV/Q + optional `quack` 2-CTA/TMA-Gather MoE + **AGY-Hybrid-ShardedKV** (`F0B0`, 1/8 sharded KV, zero `cache-dit`) + **SparseEngine** (default overlay + opt-in SM103 1-Token FP8 scoring / 256×64 Block-Sparse FA4 / 512-Key coarse centroid tail up to 15s) + **AGY v5** bit-exact FA4 load balancing for 16-step T2V. B200 retains legacy policy. | `~173.4 GiB/GPU` (`-30.1 GiB` vs replicated KV) |
 | **`pro6000`** *(8-GPU)* | 8× RTX PRO 6000 96 GB (`SM120`) | Native `sm_120a` **NVFP4** / **FP8** Tensor Core kernels, 99 KB-SMEM fused `Attention` + 20-step `Sinkhorn` (`mHC`) + zero-sync grouped `MultiHeadMoE` + async PCIe overlap | `~72 GiB/GPU` (zero offload, 40L 482B) |
 | **`pro6000`** *(1-GPU, `in_memory`)* | 1× RTX PRO 6000 96 GB (`SM120`) | Single-card 482B NVFP4 inference with **zero NVMe I/O** during denoising (all offloaded MoE shards pinned in Host DRAM + async PCIe H2D double-buffering) | `~80 GiB` VRAM, `>= 260 GB` Host RAM |
 | **`pro6000`** *(1-GPU, `nvme_64g`)* | 1× RTX PRO 6000 96 GB (`SM120`) | Single-card 482B NVFP4 inference for **64 GB DRAM** hosts: 8-thread zero-copy `pread64` NVMe streaming into a 6-slot pinned ring + 3L interleaved host cache + native SM120 `mxf4nvf4` grouped MoE & fused `cudnn_gqa` / in-place `mHC` (Dense default: **5s 720p `85.3 s/step` / `2.81×`**, **10s 720p `256.6 s/step`**; opt-in `--pro6000-sparse d20 --pro6000-step-cache s8`: **5s 16-step `20.1 min` / `3.19×`**, skip steps down to `56.1 s/step`) | `~69–72 GiB` VRAM (5s) / `~79 GiB` (10s), `<= 28 GiB` Dense / `<= 53 GiB` Sparse+S8 Host RSS |
@@ -53,14 +53,20 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir ckpt/ea
 
 ## Quick Start
 
-### 1. NVIDIA B300 (8-GPU, AGY-Hybrid-ShardedKV + SparseEngine Protect104 + AGY v5 FA4 Rebalance)
+### 1. NVIDIA B300 (8-GPU, AGY-Hybrid-ShardedKV + SparseEngine + AGY v5 FA4 Rebalance)
 
 ```bash
-# Default B300 fast mode: stack9 + AGY-Hybrid-ShardedKV (F0B0) + SparseEngine Protect104 + AGY v5 FA4 rebalance
+# Default B300 fast mode: stack9 + AGY-Hybrid-ShardedKV (F0B0) + default SparseEngine overlay + AGY v5 FA4 rebalance
 torchrun --nproc_per_node=8 inference/pipeline/entry.py \
     --kernel-backend b300 --b300-step-cache agy_hybrid --sparse protect --b300-fa4-rebalance v5 \
     --prompt "a red fox running across fresh snow at sunrise" \
     --seconds 10 --resolution 720p --fps 25 --output output/
+
+# SM103 Token-Scored Fine-Block SparseEngine (1-Token FP8 LSE scoring + 256x64 BF16 Block-Sparse FA4 + 512-Key coarse centroid tail; supports up to 15s / 524K tokens):
+torchrun --nproc_per_node=8 inference/pipeline/entry.py \
+    --kernel-backend b300 --b300-step-cache agy_hybrid --sparse token_fast --b300-fa4-rebalance v5 \
+    --prompt "a red fox running across fresh snow at sunrise" \
+    --seconds 15 --resolution 720p --fps 25 --output output/
 
 # Disable cache/sparse for exact bit-identical dense stack9 + AGY v5 FA4 load balancing (or I2V/R2V):
 torchrun --nproc_per_node=8 inference/pipeline/entry.py \
@@ -71,9 +77,10 @@ torchrun --nproc_per_node=8 inference/pipeline/entry.py \
 Use `requirements-b300.txt` in addition to the base dependencies (`flash-attn-4==4.0.0b20`; `cache-dit==1.5.1` is only needed for `--b300-step-cache s8_legacy`). The reference environment used PyTorch 2.11 with CUDA 13.0 and FlashAttention 2.8.3.post1 alongside FA4. Run one request at a time per worker group.
 
 * **AGY-Hybrid-ShardedKV (`--b300-step-cache agy_hybrid` / `s8`, default)**: Stores only each rank's 1/8th BF16 Video KV shard (`4.33 GiB/GPU` vs `33.8 GiB/GPU` replicated, saving **`30.09 GiB/GPU`** total peak VRAM: `203.53 → 173.44 GiB`, unlocking Qwen resident encoding) and overlaps single-layer async `all_gather_into_tensor` with A/T QKV projection on skipped steps `{5, 6, 8, 9, 10, 12, 13, 14}` (`front=0, back=0`, 320 video blocks). Uses zero-`cache-dit` log-SNR $\lambda_t$ 1st-order capped extrapolation (`video_coeff=0.80, max_ratio=2.0, feedback=0.70`) + dynamic `VideoCorrection` (**`59.235s → 52.898s` / `-10.70%`** warm interleaved on 8× B300 250f; **5/5 prompts LPIPS win** `0.0912 → 0.0864`, 95% paired bootstrap CI `[-0.0071, -0.0027]`, Audio Cos `0.9723 → 0.9779`, spectral err `14.75% → 14.55%`). Alternate presets: `agy_hybrid_v070` (conservative cap), `agy_hybrid_f1b1` (336b), and `s8_legacy` (`Cache-DiT` `front=2, back=2`).
-* **SparseEngine Protect104 (`--sparse auto` / `protect`, default)**: Schedules layers 6–22 at steps 3, 4, 7, 11 and layers 2–37 at step 15 (`104` visits/rank, compatible with `front=0/1/2`) using dynamic video-token interpolation between the frozen 4s (`93,600`) and 10s (`226,800`) tables (`256 <= V`, `valid <= 262,144`), plus Long Neon MoE dispatch for per-rank rows `12,289..32,767` with automatic Zero-Scatter TMA-Gather (`quack_kernels`, `MAGI2_DISABLE_QUACK=1` to opt out) and 3-way fused `mhc9_exact` post-step. Legacy `late384` and `last2` modes remain selectable.
+* **SparseEngine SM103 Token-Scored Fine-Block FA4 (`--sparse token_fast` / `token_balanced` / `token_hifi`, opt-in)**: Implements the decoupled three-granularity B300 pipeline (`magi_sparse/sm103_token/`): covariance-aware clustering with cross-step reuse → **1-Token** FP8 scoring (4 PC query representatives with coarse-centroid LSE calibration) reduced via LogSumExp to **64-Key** block scores → zero-sync CUDA bounded global KKT allocation & index packing → **256×64** BF16 Block-Sparse FA4 alongside a parallel **512-Key** coarse centroid tail (GQA-8 packed CTA kernel) and 100% dense Audio/Text, merged in shared online softmax retaining MAGI-2's native learnable sinks. Presets: `token_fast` (alias `token_sm103`, `236` sparse calls, target density param `7.6%`), `token_balanced` (`235` sparse calls, target density param `9.5%`), `token_hifi` (matched 104-call schedule with `128`-key raw centroid tail), `token_ultrafast`, and `token_gather` (pure 1-token gather backend); custom JSON overrides are supported via `MAGI2_SPARSE_CONFIG`.
+* **Default SparseEngine Overlay (`--sparse auto` / `protect`, default)**: Schedules layers 6–22 at steps 3, 4, 7, 11 and layers 2–37 at step 15 (`104` visits/rank, compatible with `front=0/1/2`) using dynamic video-token interpolation between the frozen 4s (`93,600`) and 10s (`226,800`) tables (`256 <= V`, `valid <= 524,288`), plus Long Neon MoE dispatch for per-rank rows `12,289..65,535` (covering 10s & 15s) with automatic Zero-Scatter TMA-Gather (`quack_kernels`, `MAGI2_DISABLE_QUACK=1` to opt out) and 3-way fused `mhc9_exact` post-step. Legacy `late384` and `last2` modes remain selectable.
 * **AGY v5 / v4 Bit-Exact Lossless Stack (`--b300-fa4-rebalance {v5,v4,off}`, default `v5`)**: Dynamic-row `mhc9_exact` (`1..655,360` rows across all durations/resolutions), split-KV/Q async overlap on long sequences (`rows > 12,288`) + cross-step `FourierRope` cache, optional `quack` SM103 2-CTA/TMA-Gather MoE, and zero-copy `symm_mem` NVLink water-filling (`TILE_Q=32`, 3-step closed-loop rate calibration + receiver in-place Q projection + split-pointer Triton `_finish_split`), **100% bitwise identical** (`max_abs=0.0`, identical 16-step SHA256; **`120.37s → 117.72s` / `-2.20%`** on 250f dense, **`27.42s → 27.23s` / `-0.71%`** on 102f dense).
-* For CPU checks run `PYTHONPATH=. python tests/b300_shapes.py` and `PYTHONPATH=. python tests/b300_backend.py` with CUDA devices hidden.
+* For CPU checks run `PYTHONPATH=. python tests/b300_shapes.py`, `PYTHONPATH=. python tests/b300_backend.py`, and `PYTHONPATH=. python tests/b300_sm103_token.py` with CUDA devices hidden.
 
 ### 2. NVIDIA RTX PRO 6000 96 GB (8-GPU Zero-Offload NVFP4 Default)
 
@@ -177,7 +184,7 @@ For offline CPU validation of the ComfyUI nodes and workflow JSONs run `PYTHONPA
 | `--kernel-backend` | `auto`, `b300`, `pro6000`, `hopper`, `upstream` | Hardware kernel backend (`auto` detects SM100/103, SM120, or SM90). |
 | `--b300-step-cache` | `agy_hybrid` / `s8` *(default)*, `agy_hybrid_v070`, `agy_hybrid_f1b1`, `s8_legacy`, `dense`, `one`..`five` | B300 step cache (`agy_hybrid` = 1/8 sharded KV + log-SNR Lambda F0B0 `v=0.80, r=2.0, fb=0.70`; `s8_legacy` = Cache-DiT F2B2; `dense` = full 16 steps). |
 | `--b300-fa4-rebalance` | `v5` *(default)*, `v4`, `off` | Bit-exact B300 FA4 NVLink load balancing (`v5` = closed-loop + in-place Q; `v4` = open-loop water-fill). |
-| `--sparse` | `auto` *(default)*, `protect`, `late384`, `last2`, `off` | B300 uses Protect by default for supported S8 requests. Use `off` for dense attention. |
+| `--sparse` | `auto` *(default)*, `protect`, `token_fast` (`token_sm103`), `token_balanced`, `token_hifi`, `token_ultrafast`, `token_gather`, `late384`, `last2`, `off` | B300 sparse attention overlay (`auto`/`protect` = default S8 overlay; `token_*` = SM103 1-Token FP8 scoring + 256×64 Block-Sparse FA4 + 512-Key coarse centroid tail, configurable via `MAGI2_SPARSE_CONFIG`; `off` = dense). |
 | `--dram-mode` | `auto`, `in_memory`, `nvme_64g` | Single-card PRO 6000 Host DRAM tier (`in_memory` = zero NVMe; `nvme_64g` = 64 GB RAM + NVMe). |
 | `--quant` | `auto`, `nvfp4`, `fp8`, `w4` / `w4a16`, `bf16` | Weight precision (PRO 6000 defaults to `nvfp4`, auto-loading / auto-downloading `DAGroup-PKU/RBA-MAGI-2-NVFP4`; Hopper uses `fp8` / `w4` / `bf16`). |
 | `--hopper-tier` | `auto` *(default)*, `bf16_8g`, `fp8_8g`, `fp8_4g`, `w4_2g`, `extreme_1g`, `bf16_native` | Hopper (`SM90`) GPU-count & long-video tier (`auto` resolves by GPU count & `--quant`). |

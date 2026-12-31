@@ -9,13 +9,13 @@ from rba_magi2.kernels.moe_gate_up_fast import quack_available
 from rba_magi2.kernels.moe_tma_v2 import bucket_aidx, gate_up_tma_gather
 
 def bounds(valid):
-    if not 0 < valid <= (32768 - 1) * 8:
+    if not 0 < valid <= (65536 - 1) * 8:
         raise ValueError(valid)
     rows=(valid+7)//8
     tokens=rows*8
     slots=tokens*16
-    assert slots*512<2**31 and slots*2048<2**63
-    assert (tokens*8+1023)//1024<=2048
+    assert slots*2048<2**63
+    assert (tokens*8+1023)//1024<=8192
     assert 0<=tokens-valid<=7 and slots%128==0
     return valid,rows
 
@@ -87,7 +87,7 @@ class OptIn:
         if self.probe:self.probe('recv',xs)
         probs,ids=e._route(xs)
         if self.probe is None and quack_available(xs.device):
-            ends,cu,inv,a_idx=bucket_aidx(ids,1024,8)
+            ends,cu,inv,a_idx=bucket_aidx(ids,2048 if xs.shape[0]>262144 else 1024,8)
             hidden=gate_up_tma_gather(xs,e.W_gate_up,cu,a_idx,swizzle=8)
         else:
             inputs,ends,inv=neon_seg.bucket(xs,ids,2,1024,8)

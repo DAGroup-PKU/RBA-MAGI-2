@@ -47,7 +47,27 @@ KERNEL_BACKENDS = ("auto", "b300", "pro6000", "hopper", "upstream")
 DRAM_MODES = ("auto", "in_memory", "nvme_64g")
 QUANT_MODES = ("auto", "nvfp4", "fp8", "w4", "w4a16", "bf16")
 HOPPER_TIERS = ("auto", "bf16_native", "bf16_8g", "fp8_8g", "fp8_4g", "w4_2g", "extreme_1g")
-SPARSE_MODES = ("auto", "protect", "late384", "last2", "off")
+SPARSE_MODES = (
+    "auto",
+    "protect",
+    "token_sm103",
+    "token_hifi",
+    "token_balanced",
+    "token_fast",
+    "token_ultrafast",
+    "token_gather",
+    "late384",
+    "last2",
+    "off",
+)
+TOKEN_SPARSE_MODES = (
+    "token_sm103",
+    "token_hifi",
+    "token_balanced",
+    "token_fast",
+    "token_ultrafast",
+    "token_gather",
+)
 PRO6000_SPARSE_MODES = ("off", "d20")
 PRO6000_CACHE_MODES = ("off", "s8")
 FA4_REBALANCE_MODES = ("v5", "v4", "off")
@@ -152,7 +172,7 @@ def resolve_kernel_backend(requested: str = "auto", device: Optional[torch.devic
 
 
 class B300AcceleratedPipeline(Magi2Pipeline):
-    """8x B300 (`SM100/SM103`) pipeline wrapping `rba_magi2.install(preset)` + AGY-Hybrid-ShardedKV + Protect104 + AGY FA4 Rebalance."""
+    """8x B300 (`SM100/SM103`) pipeline wrapping `rba_magi2.install(preset)` + AGY-Hybrid-ShardedKV + SparseEngine + AGY FA4 Rebalance."""
 
     def __init__(self, config: Magi2Config, device: torch.device, opts: BackendOptions) -> None:
         super().__init__(config, device)
@@ -237,14 +257,15 @@ class B300AcceleratedPipeline(Magi2Pipeline):
         use_legacy_cache = cache_mode in ("one", "two", "three", "five")
         if sparse_mode not in SPARSE_MODES:
             raise ValueError(f"Unsupported sparse mode {sparse_mode!r}")
-        if sparse_mode == "protect" and not use_s8_cache:
-            raise ValueError("Protect requires --b300-step-cache agy_hybrid (or s8 / s8_legacy)")
+        is_s8_sparse = sparse_mode == "protect" or sparse_mode in TOKEN_SPARSE_MODES
+        if is_s8_sparse and not use_s8_cache:
+            raise ValueError(f"{sparse_mode!r} requires --b300-step-cache agy_hybrid (or s8 / s8_legacy)")
 
-        if sparse_mode == "protect" and (request.image is not None or request.reference_groups):
-            raise ValueError("Protect requires T2V without references")
+        if is_s8_sparse and (request.image is not None or request.reference_groups):
+            raise ValueError(f"{sparse_mode!r} requires T2V without references")
         if use_s8_cache and self.ec.num_inference_steps != 16:
-            if sparse_mode == "protect":
-                raise ValueError("S8 + Protect requires 16 steps")
+            if is_s8_sparse:
+                raise ValueError(f"S8 + {sparse_mode!r} requires 16 steps")
             print_rank_0("[b300] Falling back to dense for a non-16-step request")
             return self._generate_dense(request)
         if (not use_s8_cache and not use_legacy_cache) or request.image is not None or bool(request.reference_groups):

@@ -48,16 +48,18 @@ def check_policy():
         assert all(budget(v)[tuple(map(int,k.split('.')))]==val for k,val in expect.items())
     assert resolve_mode('off',seq,25,16,'stack9',8,(10,3))=='off'
     assert resolve_mode('auto',seq,25,16,'stack9',8,(10,0))=='late384'
-    seq.valid=262144;seq.total=262144
+    seq.valid=524288;seq.total=524288
     assert resolve_mode('auto',seq,25,16,'stack9',8,(10,3))=='protect'
+    assert resolve_mode('token_fast',seq,25,16,'stack9',8,(10,3))=='token_fast'
     assert resolve_mode('auto',seq,25,16,'stack9',4,(10,3))=='off'
     assert resolve_mode('auto',seq,25,12,'stack9',8,(10,3))=='off'
     assert resolve_mode('auto',seq,25,16,'stack9',8,(12,0))=='off'
-    seq.valid=262145;seq.total=262152
+    seq.valid=524289;seq.total=524296
     assert resolve_mode('auto',seq,25,16,'stack9',8,(10,3))=='off'
-    try:resolve_mode('protect',seq,25,16,'stack9',8,(10,3))
-    except ValueError:pass
-    else:raise AssertionError
+    for bad_mode in ('protect','token_fast'):
+        try:resolve_mode(bad_mode,seq,25,16,'stack9',8,(10,3))
+        except ValueError:pass
+        else:raise AssertionError
     print('Passed 960 geometries, frozen tables, explicit and automatic modes',flush=True)
 
 def worker(rank,path):
