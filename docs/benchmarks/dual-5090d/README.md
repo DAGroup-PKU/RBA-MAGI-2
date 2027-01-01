@@ -100,7 +100,7 @@ These settings belong to the local integration. The probe measured the first thr
 
 ## Full renders on the original single-drive layout
 
-These seven runs predate the storage split. Each used three reference images, 12.5 fps and seed 42. A–C each used identical conditioning within their 10/16-step pair. D was a separate continuous shot at **848×480** with 377 frames (30.16 s). It establishes one working duration at that resolution. We have no 30-second 720p result.
+These seven runs predate the storage split. Each used three reference images, 12.5 fps and seed 42. A–C each used identical conditioning within their 10/16-step pair. D was a separate continuous shot at **848×480** with 377 frames (30.16 s). It establishes one working duration at that resolution. We have no completed 30-second 720p render.
 
 | Clip | Size | Frames | Positions | Steps | Feature cache | Encode (s) | Sample (s) | Decode (s) | Total (s) | Mean step 3 onward (s) |
 |---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|
@@ -120,6 +120,24 @@ Stage wall times include process startup and cache checks. Use the sample column
 - BF16 expert-parallel exchange in groups of 4 + 4 matched the eight-head path bitwise at 1, 127 and 2,051 positions. For layer 2, all 16 W4A16 heads matched full reads bitwise on synthetic activations during cache fill, hit and reload after eviction.
 - Grouped sequence parallelism matched the ungrouped SageAttention 3 path bitwise in four local checks, including 64,212 positions per rank. These checks address the local execution paths. They do not establish perceptual parity with BF16 model weights.
 - The deployed two-file layout passed 133 local tests and two subtests. A separate **three-step schedule** reached audio and video latents on both drives, with step times of 71.7, 66.7 and 63.9 s. This smoke test had different timesteps from the six-step schedule above. No full paired dual-drive render was measured.
+
+### Long sequences on two GPUs
+
+We tested the [64-bit mHC output indexing change in LightX2V #1875](https://github.com/ModelTC/LightX2V/pull/1875) on the split drives after the storage comparison. MAGI-2 Base stores `4 × 6,144` elements per position. The first length that exceeds the signed 32-bit offset range is **87,382 positions per rank** (`floor(2^31 / 24,576) + 1`). Count the full packed sequence, including audio, text, references and padding.
+
+We applied the one-line change to widen the token index before multiplication, then removed the old length check in our local sampler. We also reused the 16,384-position projection chunks for long text-only requests. SageAttention 3, W4A16 and BF16 communication stayed the same.
+
+At 1280×720, 12.5 fps and seed 42, a 10-second, two-image replay (62,047 positions per rank, 10 steps) matched the original video and audio latents and aggregate routing counts exactly. Both runs peaked at **24.76 GiB of PyTorch allocations per GPU** with 28 resident heads per rank. The highest sampled device usage was 29.92 GiB in both runs.
+
+For longer requests we set `steps=1`, which disables expert residency in this loader. Each check used the same resolution, frame rate and seed. We stopped before decoding.
+
+| Target | Images | Positions per rank | Denoising result | Peak PyTorch allocation per GPU |
+|---|---:|---:|---|---:|
+| 15 s | 2 | 90,958 | All 40 layers completed | 16.76 GiB |
+| 20 s | 0 | 115,644 | All 40 layers completed | 20.42 GiB |
+| 30 s | 2 | 175,881 | CUDA ran out of memory in the first MoE layer | — |
+
+At 175,881 positions, both in-place and separate-output mHC calls matched an 8,192-position chunked reference exactly. The full model failed when launching `_ranked_up_swiglu_kernel` on both ranks. The one-step memory readings exclude resident heads, so compare them separately from the 10-step replay.
 
 ### Earlier experiments
 
@@ -178,3 +196,28 @@ assert plans_a == plans_b
 print(f"Step total  {single:.3f} -> {dual:.3f} s  ({1 - dual/single:.2%} less)")
 print(f"Ready gap   {gap_a:.3f} -> {gap_b:.3f} s  ({1 - gap_b/gap_a:.2%} less)")
 ```
+
+## Follow-up on two 32 GB GPUs
+
+Can the next layer's experts reach the GPU before the layer needs them? We adapted the [PRO 6000 host ring](../../../inference/backends/pro6000/single_pro6000.py) and [chunked QKV projection](../../../inference/backends/pro6000/single_pro6000_fast_ops.py) to the two-rank LightX2V setup. The [step measurements](followup-steps.csv) below use the split drives throughout. The earlier single-drive comparison keeps its original settings.
+
+We used the same four encoded image references across each pair, 10 seconds at 12.5 fps, seed 42, SageAttention 3, W4A16 experts and BF16 SP/EP. We stopped a ten-step Euler schedule after step 4 or 5. Each row below compares two separate runs of the local runtime.
+
+| Change | Resolution | Window | Observation |
+| --- | --- | --- | --- |
+| Read whole heads ahead across layers | 896×512 | Steps 3–4 | Mean step time fell from 50.45 to 40.93 s (18.9%). Mean GPU wait per rank fell from 21.53 to 3.40 s. |
+| Use two readers per drive instead of one | 896×512 | Steps 3–5 | Mean step time rose from 40.82 to 42.84 s. Both runs read about 210.28 GiB per step. |
+| Project QKV in chunks and scatter after RoPE | 896×512 | Step 1 | Peak PyTorch allocation per GPU fell from 8.854 to 8.137 GiB. The two GPUs subsequently retained 80 heads in total, up from 77. |
+| Cache packed heads in pageable host memory | 1280×720 | Steps 1–5 | The two drives read 1,071.27 GiB versus 1,140.30 GiB (6.05% less). Sampling took 299.59 s versus 298.67 s. |
+
+### What made a difference
+
+- **Read timing.** The baseline read selected rows after routing. Each new reader filled six pinned 432 MiB slots per rank in layer order, skipping heads already ready on the GPU. Two device slots handled transfers. Routing still selected eight experts per head per position. Pinned staging doubled from 2.53 to 5.06 GiB across the two ranks. Both granularity and scheduling changed. The four-step system swap-out counter increased by 207.52 MiB with the ring versus zero in the baseline. These counters cannot attribute the change to one process. In the separate reader test, mean head read latency increased from 142 to 266 ms with two readers. This comparison concerns whole heads on these two drives.
+- **Projection memory.** Each rank had 37,613 positions. We projected up to 16,384 rows at a time and wrote normalized, rotated Q/K and the corresponding V directly into the BF16 exchange buffer. Attention still covered the whole sequence. The peak reduction matched the 734.63 MiB full projection. Later steps used the space for more resident weights. Against a repeat baseline at comparable read latency, steps 3–5 averaged 40.64 versus 40.79 s, too close to claim a speedup.
+- **Host cache.** Each rank retained packed weights during normal reads, excluding GPU allocations including pending fills. We started at 20 heads per rank, allowed one more after two passes with headroom and backed off by at least four on pressure, down to zero. We reserved one copy of the dense shard and at least 5 GiB against MemAvailable. A system swap-out delta of 256 MiB per pass or an increase in worker VmSwap also triggered backoff. These are workstation-specific heuristics. We observed 20, 20, 21, 21 and 22 heads per rank, with 163 total cross-step hits. The ceiling of 28 was never reached. Worker VmSwap was zero at every step end, while system swap-out totaled 0.02 MiB.
+
+### Reading the measurements
+
+Compare variants within each CSV group. Step time takes the slower rank through the scheduler update. The earlier probes include a finite-value check, and the cache trial used a synchronized update with a separate monitor. Startup, encoding and decoding are excluded. GPU wait covers obtaining weights and waiting for the copy, and can overlap other work. NVMe counters cover both devices system-wide as observed by rank 0. Logical reads and head counts sum both ranks. Peak allocation takes the larger GPU value, cumulative through step 2 and reset per step thereafter. Swap-out includes zram and unrelated processes. Empty cells indicate unreported metrics.
+
+Video latents, audio latents and cumulative routing counts matched by SHA-256 for each rank and paired step. These short trials used one run per variant. Cache state, background traffic and profiling can affect timing. The percentages use different baselines and cannot be added. Full renders and longer memory limits remain unverified for these changes.
