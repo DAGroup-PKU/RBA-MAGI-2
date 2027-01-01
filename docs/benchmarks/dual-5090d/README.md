@@ -196,3 +196,28 @@ assert plans_a == plans_b
 print(f"Step total  {single:.3f} -> {dual:.3f} s  ({1 - dual/single:.2%} less)")
 print(f"Ready gap   {gap_a:.3f} -> {gap_b:.3f} s  ({1 - gap_b/gap_a:.2%} less)")
 ```
+
+## Follow-up on two 32 GB GPUs
+
+Can the next layer's experts reach the GPU before the layer needs them? We adapted the [PRO 6000 host ring](../../../inference/backends/pro6000/single_pro6000.py) and [chunked QKV projection](../../../inference/backends/pro6000/single_pro6000_fast_ops.py) to the two-rank LightX2V setup. The [step measurements](followup-steps.csv) below use the split drives throughout. The earlier single-drive comparison keeps its original settings.
+
+We used the same four encoded image references across each pair, 10 seconds at 12.5 fps, seed 42, SageAttention 3, W4A16 experts and BF16 SP/EP. We stopped a ten-step Euler schedule after step 4 or 5. Each row below compares two separate runs of the local runtime.
+
+| Change | Resolution | Window | Observation |
+| --- | --- | --- | --- |
+| Read whole heads ahead across layers | 896×512 | Steps 3–4 | Mean step time fell from 50.45 to 40.93 s (18.9%). Mean GPU wait per rank fell from 21.53 to 3.40 s. |
+| Use two readers per drive instead of one | 896×512 | Steps 3–5 | Mean step time rose from 40.82 to 42.84 s. Both runs read about 210.28 GiB per step. |
+| Project QKV in chunks and scatter after RoPE | 896×512 | Step 1 | Peak PyTorch allocation per GPU fell from 8.854 to 8.137 GiB. The two GPUs subsequently retained 80 heads in total, up from 77. |
+| Cache packed heads in pageable host memory | 1280×720 | Steps 1–5 | The two drives read 1,071.27 GiB versus 1,140.30 GiB (6.05% less). Sampling took 299.59 s versus 298.67 s. |
+
+### What made a difference
+
+- **Read timing.** The baseline read selected rows after routing. Each new reader filled six pinned 432 MiB slots per rank in layer order, skipping heads already ready on the GPU. Two device slots handled transfers. Routing still selected eight experts per head per position. Pinned staging doubled from 2.53 to 5.06 GiB across the two ranks. Both granularity and scheduling changed. The four-step system swap-out counter increased by 207.52 MiB with the ring versus zero in the baseline. These counters cannot attribute the change to one process. In the separate reader test, mean head read latency increased from 142 to 266 ms with two readers. This comparison concerns whole heads on these two drives.
+- **Projection memory.** Each rank had 37,613 positions. We projected up to 16,384 rows at a time and wrote normalized, rotated Q/K and the corresponding V directly into the BF16 exchange buffer. Attention still covered the whole sequence. The peak reduction matched the 734.63 MiB full projection. Later steps used the space for more resident weights. Against a repeat baseline at comparable read latency, steps 3–5 averaged 40.64 versus 40.79 s, too close to claim a speedup.
+- **Host cache.** Each rank retained packed weights during normal reads, excluding GPU allocations including pending fills. We started at 20 heads per rank, allowed one more after two passes with headroom and backed off by at least four on pressure, down to zero. We reserved one copy of the dense shard and at least 5 GiB against MemAvailable. A system swap-out delta of 256 MiB per pass or an increase in worker VmSwap also triggered backoff. These are workstation-specific heuristics. We observed 20, 20, 21, 21 and 22 heads per rank, with 163 total cross-step hits. The ceiling of 28 was never reached. Worker VmSwap was zero at every step end, while system swap-out totaled 0.02 MiB.
+
+### Reading the measurements
+
+Compare variants within each CSV group. Step time takes the slower rank through the scheduler update. The earlier probes include a finite-value check, and the cache trial used a synchronized update with a separate monitor. Startup, encoding and decoding are excluded. GPU wait covers obtaining weights and waiting for the copy, and can overlap other work. NVMe counters cover both devices system-wide as observed by rank 0. Logical reads and head counts sum both ranks. Peak allocation takes the larger GPU value, cumulative through step 2 and reset per step thereafter. Swap-out includes zram and unrelated processes. Empty cells indicate unreported metrics.
+
+Video latents, audio latents and cumulative routing counts matched by SHA-256 for each rank and paired step. These short trials used one run per variant. Cache state, background traffic and profiling can affect timing. The percentages use different baselines and cannot be added. Full renders and longer memory limits remain unverified for these changes.
