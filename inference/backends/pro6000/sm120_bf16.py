@@ -20,6 +20,8 @@ Drop-in acceleration module for :mod:`inference.model.magi2` (strictly compatibl
 
 from __future__ import annotations
 
+from ...utils.tensor_version import tensor_version
+
 from collections import OrderedDict
 import importlib
 import os
@@ -300,7 +302,7 @@ def fast_attention_with_sinks(
 
 def _get_router_3slice_weights(mod):
     w = mod.router.weight
-    key = (w.data_ptr(), w._version, mod.head_start, mod.local_heads, mod.num_experts)
+    key = (w.data_ptr(), tensor_version(w), mod.head_start, mod.local_heads, mod.num_experts)
     cached = getattr(mod, "_sm120_mg_cache", None)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -326,7 +328,7 @@ def _get_router_fp32_weights(mod):
     rows = slice(mod.head_start * E, (mod.head_start + lH) * E)
     w = mod.router.weight
     b = mod.router.expert_bias
-    key = (w.data_ptr(), w._version, b.data_ptr(), b._version, mod.head_start, lH, E, D)
+    key = (w.data_ptr(), tensor_version(w), b.data_ptr(), tensor_version(b), mod.head_start, lH, E, D)
     cached = getattr(mod, "_rba_sm120_router_f32", None)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -630,7 +632,7 @@ def _combine_moe_kernel(
 def _get_mhc_3slice_weights(mod):
     w = mod.proj.weight
     M_mod, out_f, in_f = mod.proj.num_modality, mod.proj.out_features, mod.proj.in_features
-    key = (w.data_ptr(), w._version, M_mod, out_f, in_f)
+    key = (w.data_ptr(), tensor_version(w), M_mod, out_f, in_f)
     cached = getattr(mod, "_sm120_mhc_3slice", None)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -1211,13 +1213,13 @@ def install(m) -> None:
             end,
             valid,
             coords.data_ptr(),
-            coords._version,
+            tensor_version(coords),
             modality.data_ptr(),
-            modality._version,
+            tensor_version(modality),
             text.data_ptr(),
-            text._version,
+            tensor_version(text),
             te_w.data_ptr(),
-            te_w._version,
+            tensor_version(te_w),
         )
         entry = cache.get(cache_key)
         if entry is not None:

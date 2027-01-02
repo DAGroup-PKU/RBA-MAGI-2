@@ -22,6 +22,8 @@ Installed via `_install_single_gpu_chunked_ops()` in `single_pro6000.py` after `
 
 from __future__ import annotations
 
+from ...utils.tensor_version import tensor_version
+
 import threading
 from typing import Any, Optional
 
@@ -47,7 +49,7 @@ def _is_pure_bf16_linear(mod: Any) -> bool:
 def _f32_contig_tensor(owner: Any, attr: str, t: torch.Tensor) -> torch.Tensor:
     if t.dtype == torch.float32 and t.is_contiguous():
         return t
-    key = (t.data_ptr(), t._version)
+    key = (t.data_ptr(), tensor_version(t))
     cached = getattr(owner, attr, None)
     if cached is not None and cached[0] == key:
         return cached[1]
