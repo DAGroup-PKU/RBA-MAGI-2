@@ -4,6 +4,8 @@ On a 96 GB host, splitting expert reads across two NVMe drives by expert-paralle
 
 This community test used the [RBA-MAGI-2-NVFP4 checkpoint](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4) in a **locally modified [LightX2V](https://github.com/ModelTC/LightX2V/tree/5b5d8f83f60f6d1237dcc2dd058d7a6e40b74627) runtime**. The results describe that integration. We did not benchmark the stock RBA or LightX2V backends. This report includes the method and measurements only.
 
+A [separate two-GPU study](tela/README.md) covers grouped BF16 exchanges, per-GPU MoE chunk sizes and host cache limits in a native Tela port. It includes a CPU scheduling example and raw sampling times.
+
 ## Where the time went
 
 We ran the single-drive case first, then the split case. Both used two GPUs, the same encoded prompt and three reference images, seed 42, a 1280×720 target at 12.5 fps for 125 frames, and the same six-step schedule. The packed sequence had 128,424 positions, 64,212 per rank. We measured steps 1–3, including the first pass and cache fill. Encoding, process launch and decoding are outside this comparison.
